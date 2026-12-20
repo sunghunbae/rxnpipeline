@@ -1,0 +1,426 @@
+From 69b714f3244070c00f1efb4b2f092048879c13fd Mon Sep 17 00:00:00 2001
+From: Sung-Hun Bae <sunghun.bae@gmail.com>
+Date: Sun, 20 Dec 2026 22:53:24 +0000
+Subject: [PATCH] Fix parallel enumeration under spawn and forkserver
+
+Workers rebuild the bundled templates from the reaction list instead of
+receiving several MB of pickled templates each, starting a pool inside a
+worker that is still importing __main__ raises RuntimeError instead of
+hanging the parent, and a broken pool is shut down before it is dropped.
+---
+ CHANGELOG.md                 |   7 ++
+ src/smartreact/enumerator.py |  52 +++++++--
+ src/smartreact/keygen.py     |  36 +++++-
+ tests/test_spawn_guard.py    | 210 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 290 insertions(+), 15 deletions(-)
+ create mode 100644 tests/test_spawn_guard.py
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 4a1abf6..d1f9d11 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -8,6 +8,13 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
+ 
+ - `sort_reactants` argument (default `True`) on `ReactionEnumerator.enumerate_pair`, `products_for_pair`, `enumerate_pairs` and `enumerate_pairs_lazy`. With `sort_reactants=False`, `reactant_a` and `reactant_b` of each result keep the order of the input pair, so a caller can supply reactants in a deterministic order. The default behaviour is unchanged.
+ 
++### Fixed
++
++- Parallel enumeration and key generation under the `spawn` and `forkserver` start methods (the defaults on macOS, Windows and Python >= 3.14):
++  - workers rebuild the bundled templates from the reaction list instead of receiving several MB of pickled templates each
++  - starting a pool while a worker is still importing the main module (a script without an `if __name__ == "__main__":` guard) now raises `RuntimeError` and the parent gets `BrokenProcessPool`, instead of hanging
++  - a broken pool is shut down before it is discarded
++
+ ## [2.0.1] 2026-09-23
+ 
+ ### Fixed
+diff --git a/src/smartreact/enumerator.py b/src/smartreact/enumerator.py
+index d14deae..79c26b3 100644
+--- a/src/smartreact/enumerator.py
++++ b/src/smartreact/enumerator.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import itertools
+ import logging
++import multiprocessing
+ import os
+ from collections.abc import Iterable, Iterator, Sequence
+ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
+@@ -12,7 +13,7 @@ from rdkit import Chem, RDLogger
+ from rdkit.Chem import AllChem
+ 
+ from .cleaning import clean_smiles as _clean_smiles
+-from .keygen import KeyGenerator
++from .keygen import KeyGenerator, _new_process_pool
+ from .keys import build_template_index, candidate_templates, extract_key_strings
+ from .templates import load_templates
+ from .types import ReactionResult, ReactionTemplate
+@@ -78,9 +79,22 @@ def _worker_init(
+     templates: list[ReactionTemplate] | None = None,
+     template_index: dict[tuple[str, str], list[int]] | None = None,
+     log_file: str | None = None,
++    reaction_list: Literal["all"] | tuple[str, ...] | None = None,
+ ) -> None:
+-    """Configure templates, the key-pair template index, and logging in worker processes."""
++    """Configure templates, the key-pair template index, and logging in worker processes.
++
++    Pass either ``templates`` (shipped to the worker as-is) or ``reaction_list``,
++    in which case the worker loads the bundled templates and builds the index
++    itself.  Rebuilding takes ~0.1 s, whereas the full template set pickles to
++    several MB per worker under ``spawn``/``forkserver``.  A payload that large
++    also makes CPython block the parent forever if a worker dies during startup
++    (e.g. a script without an ``if __name__ == "__main__":`` guard).
++    """
+     global _WORKER_TEMPLATES, _WORKER_TEMPLATE_INDEX
++    if templates is None and reaction_list is not None:
++        templates = load_templates(reaction_list=reaction_list)
++        if template_index is None:
++            template_index = build_template_index(templates)
+     if templates is not None:
+         _WORKER_TEMPLATES = templates
+     if template_index is not None:
+@@ -221,19 +235,35 @@ class ReactionEnumerator:
+             self.n_cores = max(1, int(n_cores))
+ 
+         self.keygen = KeyGenerator(n_cores=self.n_cores)
+-        self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
++        self._reaction_list: Literal["all"] | tuple[str, ...]
++        if isinstance(reaction_list, str):
++            # Raises ValueError unless reaction_list == "all".
++            self.templates: list[ReactionTemplate] = load_templates(reaction_list=reaction_list)
++            self._reaction_list = "all"
++        else:
++            # Materialise once: it is consumed here and replayed in each worker.
++            self._reaction_list = tuple(reaction_list)
++            self.templates = load_templates(reaction_list=self._reaction_list)
++        self._bundled_templates = self.templates
+         self.template_index = build_template_index(self.templates)
+         self.log_file = log_file
+         self._pool: ProcessPoolExecutor | None = None
+ 
+     def _get_pool(self) -> ProcessPoolExecutor:
+         if self._pool is None:
+-            self._pool = ProcessPoolExecutor(
+-                max_workers=self.n_cores,
+-                initializer=partial(
++            if self.templates is self._bundled_templates and (
++                multiprocessing.get_start_method() != "fork"
++            ):
++                # spawn/forkserver pickle the initializer for every worker: send
++                # the (tiny) reaction list and let workers rebuild the templates.
++                initializer = partial(_worker_init, None, None, self.log_file, self._reaction_list)
++            else:
++                # fork inherits the parent's memory, so nothing is pickled; also
++                # used when ``self.templates`` was replaced after construction.
++                initializer = partial(
+                     _worker_init, self.templates, self.template_index, self.log_file
+-                ),
+-            )
++                )
++            self._pool = _new_process_pool(self.n_cores, initializer=initializer)
+         return self._pool
+ 
+     def close(self) -> None:
+@@ -410,7 +440,7 @@ class ReactionEnumerator:
+         if clean_smiles:
+             unique_dirty = list({s for pair in pair_list for s in pair})
+             if parallel and self.n_cores > 1:
+-                with ProcessPoolExecutor(max_workers=self.n_cores) as ex:
++                with _new_process_pool(self.n_cores) as ex:
+                     clean_results: dict[str, str | None] = dict(
+                         zip(unique_dirty, ex.map(_clean_smiles, unique_dirty), strict=True)
+                     )
+@@ -488,7 +518,9 @@ class ReactionEnumerator:
+         except BrokenExecutor:
+             # A worker crashed (e.g. OOM inside RDKit). Clear the broken pool so
+             # the next call automatically spawns a fresh one, then re-raise.
+-            self._pool = None
++            pool, self._pool = self._pool, None
++            if pool is not None:
++                pool.shutdown(wait=False, cancel_futures=True)
+             raise
+         finally:
+             # Cancel any futures not yet consumed (e.g. generator abandoned early).
+diff --git a/src/smartreact/keygen.py b/src/smartreact/keygen.py
+index ae26909..3617ccd 100644
+--- a/src/smartreact/keygen.py
++++ b/src/smartreact/keygen.py
+@@ -1,7 +1,8 @@
+ from __future__ import annotations
+ 
++import multiprocessing
+ import os
+-from collections.abc import Iterable
++from collections.abc import Callable, Iterable
+ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor, as_completed
+ from importlib.resources import files
+ 
+@@ -41,6 +42,29 @@ def load_rules() -> list[Rule]:
+     return rules
+ 
+ 
++def _new_process_pool(
++    max_workers: int, initializer: Callable[[], object] | None = None
++) -> ProcessPoolExecutor:
++    """Create a ``ProcessPoolExecutor``, failing fast inside a bootstrapping worker.
++
++    With the ``spawn``/``forkserver`` start methods (the default on macOS,
++    Windows and Python >= 3.14), each worker re-imports the main module.  If
++    that module starts a pool at import time (no ``if __name__ == "__main__":``
++    guard), the worker would create its own executor before CPython rejects the
++    nested process start; the executor's manager thread then keeps the worker
++    alive and the parent waits forever.  Raising here, before any executor is
++    created, lets the worker exit so the parent gets a ``BrokenProcessPool``.
++    """
++    if getattr(multiprocessing.current_process(), "_inheriting", False):
++        raise RuntimeError(
++            "smartreact attempted to start worker processes while a worker was "
++            "still importing the main module. With the 'spawn' or 'forkserver' "
++            "start method, protect the entry point of scripts that use "
++            'parallel processing with `if __name__ == "__main__":`.'
++        )
++    return ProcessPoolExecutor(max_workers=max_workers, initializer=initializer)
++
++
+ _WORKER_RULES_CACHE: list[Rule] | None = None
+ 
+ 
+@@ -106,7 +130,7 @@ class KeyGenerator:
+ 
+     def _get_pool(self) -> ProcessPoolExecutor:
+         if self._pool is None:
+-            self._pool = ProcessPoolExecutor(max_workers=self.n_cores)
++            self._pool = _new_process_pool(self.n_cores)
+         return self._pool
+ 
+     def close(self) -> None:
+@@ -181,9 +205,11 @@ class KeyGenerator:
+                 except Exception:
+                     results_dict[idx] = KeysResult(smiles=s, matches=[])
+         except BrokenExecutor:
+-            # A worker crashed. Clear the broken pool so the next call spawns a
+-            # fresh one, then re-raise.
+-            self._pool = None
++            # A worker crashed. Release and clear the broken pool so the next
++            # call spawns a fresh one, then re-raise.
++            pool, self._pool = self._pool, None
++            if pool is not None:
++                pool.shutdown(wait=False, cancel_futures=True)
+             raise
+ 
+         return [results_dict[i] for i in range(len(smiles))]
+diff --git a/tests/test_spawn_guard.py b/tests/test_spawn_guard.py
+new file mode 100644
+index 0000000..6208f78
+--- /dev/null
++++ b/tests/test_spawn_guard.py
+@@ -0,0 +1,210 @@
++"""Regression tests for running parallel enumeration under spawn/forkserver.
++
++With the ``spawn`` and ``forkserver`` start methods (the default on macOS,
++Windows and Python >= 3.14), every worker re-imports the main script.  A script
++that starts a pool at import time (no ``if __name__ == "__main__":`` guard)
++must fail fast with an actionable error instead of hanging, and a guarded
++script -- the README batch example -- must work.
++"""
++
++from __future__ import annotations
++
++import multiprocessing
++import os
++import pickle
++import subprocess
++import sys
++import textwrap
++from pathlib import Path
++
++import pytest
++
++import smartreact
++from smartreact import KeyGenerator, ReactionEnumerator
++from smartreact.enumerator import _worker_init
++from smartreact.keygen import _new_process_pool
++from smartreact.keys import build_template_index
++from smartreact.templates import load_templates
++
++GUARD_MESSAGE = "protect the entry point"
++SUBPROCESS_TIMEOUT = 180
++
++_START_METHODS = multiprocessing.get_all_start_methods()
++
++# The README batch example, run under an explicitly selected start method.
++GUARDED_SCRIPT = """
++import multiprocessing
++from smartreact import ReactionEnumerator
++
++pairs = [
++    ("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1"),
++    ("c1ccc(I)cc1", "CCN"),
++    ("CC(=O)O", "CCNC"),
++]
++
++if __name__ == "__main__":
++    multiprocessing.set_start_method("{method}")
++    with ReactionEnumerator(n_cores=2) as enumerator:
++        results = enumerator.enumerate_pairs(pairs, parallel=True)
++        cleaned = enumerator.enumerate_pairs(pairs, parallel=True, clean_smiles=True)
++    for result in results + cleaned:
++        print("RESULT", result.reaction_name, ",".join(result.products))
++"""
++
++# The same workload without the __main__ guard.
++UNGUARDED_SCRIPT = """
++import multiprocessing
++from smartreact import ReactionEnumerator
++
++multiprocessing.set_start_method("{method}", force=True)
++enumerator = ReactionEnumerator(n_cores=2)
++enumerator.enumerate_pairs(
++    [("c1ccc(Br)cc1", "c1ccc(B(O)O)cc1"), ("c1ccc(I)cc1", "CCN")], parallel=True
++)
++print("UNREACHABLE")
++"""
++
++
++def _run_script(tmp_path: Path, source: str) -> subprocess.CompletedProcess[str]:
++    """Run *source* as a ``__main__`` script in a fresh interpreter."""
++    script = tmp_path / "script.py"
++    script.write_text(textwrap.dedent(source), encoding="utf-8")
++    # Make the package under test importable whether or not it is installed.
++    src_dir = str(Path(smartreact.__file__).resolve().parent.parent)
++    env = dict(os.environ)
++    env["PYTHONPATH"] = os.pathsep.join(filter(None, [src_dir, env.get("PYTHONPATH")]))
++    env["PYTHONDONTWRITEBYTECODE"] = "1"
++    return subprocess.run(
++        [sys.executable, str(script)],
++        capture_output=True,
++        text=True,
++        timeout=SUBPROCESS_TIMEOUT,
++        env=env,
++        cwd=tmp_path,
++        stdin=subprocess.DEVNULL,
++    )
++
++
++@pytest.fixture
++def bootstrapping_worker(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Make this process look like a spawn worker still importing ``__main__``."""
++    monkeypatch.setattr(multiprocessing.current_process(), "_inheriting", True, raising=False)
++
++
++class TestNewProcessPool:
++    def test_creates_pool_normally(self):
++        pool = _new_process_pool(1)
++        try:
++            assert pool.submit(abs, -3).result(timeout=60) == 3
++        finally:
++            pool.shutdown(wait=True)
++
++    @pytest.mark.usefixtures("bootstrapping_worker")
++    def test_refuses_inside_bootstrapping_worker(self):
++        with pytest.raises(RuntimeError, match=GUARD_MESSAGE):
++            _new_process_pool(2)
++
++    @pytest.mark.usefixtures("bootstrapping_worker")
++    def test_enumerator_pool_refused_and_not_cached(self):
++        e = ReactionEnumerator(n_cores=2)
++        with pytest.raises(RuntimeError, match=GUARD_MESSAGE):
++            e._get_pool()  # noqa: SLF001
++        assert e._pool is None  # noqa: SLF001
++
++    @pytest.mark.usefixtures("bootstrapping_worker")
++    def test_keygen_pool_refused_and_not_cached(self):
++        kg = KeyGenerator(n_cores=2)
++        with pytest.raises(RuntimeError, match=GUARD_MESSAGE):
++            kg._get_pool()  # noqa: SLF001
++        assert kg._pool is None  # noqa: SLF001
++
++
++@pytest.mark.parametrize(
++    "method",
++    [
++        pytest.param(m, marks=pytest.mark.skipif(m not in _START_METHODS, reason=f"no {m}"))
++        for m in ("spawn", "forkserver")
++    ],
++)
++def test_guarded_readme_example_runs(tmp_path: Path, method: str):
++    proc = _run_script(tmp_path, GUARDED_SCRIPT.format(method=method))
++    assert proc.returncode == 0, proc.stderr
++    results = [line.split()[1:] for line in proc.stdout.splitlines() if line.startswith("RESULT")]
++    expected = [
++        ["suzuki", "c1ccc(-c2ccccc2)cc1"],
++        ["B-H", "CCNc1ccccc1"],
++        ["amide_coupling", "CCN(C)C(C)=O"],
++    ]
++    assert results == expected * 2
++
++
++class TestWorkerInitializerPayload:
++    """Workers rebuild templates from ``reaction_list`` instead of receiving them.
++
++    A multi-MB initializer is pickled once per worker under spawn/forkserver,
++    and CPython blocks the parent forever writing it to a worker that died at
++    startup (the unguarded-script case below).
++    """
++
++    @pytest.fixture
++    def spawn_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        monkeypatch.setattr(multiprocessing, "get_start_method", lambda *a, **k: "spawn")
++
++    @staticmethod
++    def _initializer(e: ReactionEnumerator, monkeypatch: pytest.MonkeyPatch):
++        captured = {}
++
++        def fake_pool(max_workers, **kwargs):
++            captured.update(kwargs)
++            return object()
++
++        monkeypatch.setattr("smartreact.enumerator._new_process_pool", fake_pool)
++        e._get_pool()  # noqa: SLF001
++        return captured["initializer"]
++
++    @pytest.mark.usefixtures("spawn_default")
++    def test_initializer_is_small_under_spawn(self, monkeypatch: pytest.MonkeyPatch):
++        e = ReactionEnumerator(n_cores=2)
++        initializer = self._initializer(e, monkeypatch)
++        assert len(pickle.dumps(initializer)) < 4096
++        assert initializer.args[:2] == (None, None)
++
++    @pytest.mark.usefixtures("spawn_default")
++    def test_replaced_templates_are_shipped(self, monkeypatch: pytest.MonkeyPatch):
++        e = ReactionEnumerator(n_cores=2)
++        e.templates = [t for t in e.templates if t.name == "suzuki"]
++        e.template_index = build_template_index(e.templates)
++        initializer = self._initializer(e, monkeypatch)
++        assert initializer.args[0] is e.templates
++
++    def test_generator_reaction_list_is_replayable(self, monkeypatch: pytest.MonkeyPatch):
++        monkeypatch.setattr(multiprocessing, "get_start_method", lambda *a, **k: "spawn")
++        e = ReactionEnumerator(reaction_list=(n for n in ["suzuki", "amide_coupling"]))
++        initializer = self._initializer(e, monkeypatch)
++        assert initializer.args[3] == ("suzuki", "amide_coupling")
++
++    @pytest.mark.parametrize("reaction_list", ["all", ("suzuki", "amide_coupling")])
++    def test_worker_rebuilds_same_templates(self, monkeypatch, reaction_list):
++        import smartreact.enumerator as enum_mod
++
++        monkeypatch.setattr(enum_mod, "_WORKER_TEMPLATES", None)
++        monkeypatch.setattr(enum_mod, "_WORKER_TEMPLATE_INDEX", None)
++        _worker_init(None, None, None, reaction_list)
++        expected = load_templates(reaction_list=reaction_list)
++        assert expected == enum_mod._WORKER_TEMPLATES  # noqa: SLF001
++        assert build_template_index(expected) == enum_mod._WORKER_TEMPLATE_INDEX  # noqa: SLF001
++
++
++@pytest.mark.parametrize(
++    "method",
++    [
++        pytest.param(m, marks=pytest.mark.skipif(m not in _START_METHODS, reason=f"no {m}"))
++        for m in ("spawn", "forkserver")
++    ],
++)
++def test_unguarded_script_fails_fast_with_guard_hint(tmp_path: Path, method: str):
++    proc = _run_script(tmp_path, UNGUARDED_SCRIPT.format(method=method))
++    assert proc.returncode != 0
++    assert "UNREACHABLE" not in proc.stdout
++    assert GUARD_MESSAGE in proc.stderr
++    assert 'if __name__ == "__main__":' in proc.stderr

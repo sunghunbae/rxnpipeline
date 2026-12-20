@@ -1,0 +1,898 @@
+"""Tests for rxnpipeline.pipeline (BBLibrary, ReactionPipeline, compute_properties)."""
+
+import csv
+import logging
+from pathlib import Path
+
+import pytest
+from rdkit import Chem
+from smartreact import ReactionEnumerator
+
+import rxnpipeline.pipeline as pipeline_mod
+from rxnpipeline import deprotect_smiles
+from rxnpipeline.pipeline import (
+    CSV_COLUMNS,
+    PROPERTY_COLUMNS,
+    BBLibrary,
+    ProductRecord,
+    Reaction,
+    ReactionPipeline,
+    compute_properties,
+    find_reactions,
+)
+
+from .conftest import ACETIC_ACID, ETHYLAMINE
+
+AMIDE = ["amide_coupling"]
+# Acetic/benzoic-acid amides are covered separately by
+# test_default_deprotect_keeps_n_acyl_amide_products.
+NICOTINIC_ACID = Chem.CanonSmiles("OC(=O)c1cccnc1")
+BOC_PIPERAZINE = Chem.CanonSmiles("CC(C)(C)OC(=O)N1CCNCC1")
+BOC_AMIDE = Chem.CanonSmiles("O=C(c1cccnc1)N1CCN(C(=O)OC(C)(C)C)CC1")
+ACYL_PIPERAZINE = Chem.CanonSmiles("O=C(c1cccnc1)N1CCNCC1")
+N_ETHYL_AMIDE = Chem.CanonSmiles("CCNC(=O)c1cccnc1")
+DIACYL_PIPERAZINE = Chem.CanonSmiles("O=C(c1cccnc1)N1CCN(C(=O)c2cccnc2)CC1")
+
+
+def canon(smi: str) -> str:
+    return Chem.CanonSmiles(smi)
+
+
+@pytest.fixture()
+def acids() -> dict[str, str]:
+    return {NICOTINIC_ACID: "NicOH"}
+
+
+@pytest.fixture()
+def amines() -> dict[str, str]:
+    return {canon(ETHYLAMINE): "EtNH2", BOC_PIPERAZINE: "BocPip"}
+
+
+def read_csv(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def write_sdf(path: Path, entries: list[tuple[str, str]]) -> None:
+    writer = Chem.SDWriter(str(path))
+    for smi, name in entries:
+        mol = Chem.MolFromSmiles(smi)
+        mol.SetProp("_Name", name)
+        mol.SetProp("ID", f"id-{name}" if name else "")
+        writer.write(mol)
+    writer.close()
+
+
+# --------------------------------------------------------------------------- #
+# compute_properties
+# --------------------------------------------------------------------------- #
+def test_compute_properties_values():
+    props = compute_properties("CCO")
+    assert len(props) == len(PROPERTY_COLUMNS)
+    mw, heavy, rot, tpsa, qed = props
+    assert mw == pytest.approx(46.07, abs=0.01)
+    assert heavy == 3
+    assert rot == 0
+    assert tpsa == pytest.approx(20.23, abs=0.01)
+    assert 0 < qed < 1
+
+
+def test_compute_properties_unparseable_returns_blanks(caplog):
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        assert compute_properties("not_a_smiles") == [""] * len(PROPERTY_COLUMNS)
+    assert "unparseable" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# BBLibrary
+# --------------------------------------------------------------------------- #
+def test_bblibrary_reads_sdf_names_fallback_and_duplicates(tmp_path):
+    sdf = tmp_path / "bb.sdf"
+    write_sdf(sdf, [("NCC", "A"), ("CCN", "dup"), ("c1ccccc1N", "")])
+    lib = BBLibrary(sdf)
+    assert lib.get_library() == {"CCN": "A", "Nc1ccccc1": "mol_1"}
+    assert len(lib) == 2 and "CCN" in lib and lib["CCN"] == "A"
+    assert lib.get_smiles() == ["CCN", "Nc1ccccc1"]
+    assert lib.get_names() == ["A", "mol_1"]
+
+
+def test_bblibrary_name_property(tmp_path):
+    sdf = tmp_path / "bb.sdf"
+    write_sdf(sdf, [("CCN", "A")])
+    assert BBLibrary(sdf, name_property="ID").get_library() == {"CCN": "id-A"}
+
+
+def test_bblibrary_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        BBLibrary(tmp_path / "missing.sdf")
+
+
+def test_bblibrary_clean_returns_new_library_and_keeps_original(tmp_path):
+    sdf = tmp_path / "bb.sdf"
+    write_sdf(sdf, [("CCN.Cl", "salt"), ("CCN", "free")])
+    lib = BBLibrary(sdf)
+    before = lib.get_library()
+    cleaned = lib.clean("amines")
+    assert isinstance(cleaned, BBLibrary) and cleaned is not lib
+    assert cleaned.get_library() == {"CCN": "salt"}  # first name kept on merge
+    assert lib.get_library() == before
+
+
+def test_bblibrary_from_smiles_whitespace(tmp_path):
+    smi = tmp_path / "bb.smi"
+    smi.write_text(
+        "# comment\n"
+        "\n"
+        "NCC  ethyl amine\n"  # name with spaces, extra whitespace
+        "CCN\tdup\n"  # duplicate after canonicalization
+        "c1ccccc1N\n"  # no name -> generated
+        "not_a_smiles bad\n",
+        encoding="utf-8",
+    )
+    lib = BBLibrary.from_smiles(smi)
+    assert isinstance(lib, BBLibrary)
+    assert lib.get_library() == {"CCN": "ethyl amine", "Nc1ccccc1": "mol_1"}
+
+
+def test_bblibrary_from_smiles_logs_failures(tmp_path, caplog):
+    smi = tmp_path / "bb.smi"
+    smi.write_text("CCN a\nnot_a_smiles bad\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        BBLibrary.from_smiles(smi)
+    assert "line 2" in caplog.text
+
+
+def test_bblibrary_from_smiles_delimiter_columns_header(tmp_path):
+    smi = tmp_path / "bb.csv"
+    smi.write_text("id,smiles\nA1, NCC \nA2,c1ccccc1N\nA3,\n", encoding="utf-8")
+    lib = BBLibrary.from_smiles(smi, delimiter=",", smiles_column=1, name_column=0, header=True)
+    assert lib.get_library() == {"CCN": "A1", "Nc1ccccc1": "A2"}
+
+
+def test_bblibrary_from_smiles_no_name_column(tmp_path):
+    smi = tmp_path / "bb.smi"
+    smi.write_text("CCN x\nCCO y\n", encoding="utf-8")
+    lib = BBLibrary.from_smiles(smi, name_column=None, fallback_prefix="bb")
+    assert lib.get_library() == {"CCN": "bb_1", "CCO": "bb_2"}
+
+
+def test_bblibrary_from_smiles_round_trips_write_smi(tmp_path):
+    p = ReactionPipeline({"OCC": "EtOH", "c1ccccc1N": "aniline"})
+    for header in (False, True):
+        out = tmp_path / f"lib_{header}.smi"
+        p.write_smi(out, header=header)
+        assert BBLibrary.from_smiles(out, header=header).get_library() == p.to_dict()
+    p.write_smi(tmp_path / "tab.smi", delimiter="\t")
+    assert BBLibrary.from_smiles(tmp_path / "tab.smi", delimiter="\t") == p.to_dict()
+
+
+def test_bblibrary_from_smiles_errors(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        BBLibrary.from_smiles(tmp_path / "missing.smi")
+    (tmp_path / "x.smi").write_text("CCO a\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        BBLibrary.from_smiles(tmp_path / "x.smi", smiles_column=1, name_column=1)
+    with pytest.raises(ValueError):
+        BBLibrary.from_smiles(tmp_path / "x.smi", smiles_column=-1)
+    with pytest.raises(ValueError):
+        BBLibrary.from_smiles(tmp_path / "x.smi", delimiter="")
+
+
+def test_bblibrary_get_library_is_a_copy():
+    lib = BBLibrary.from_dict({"CCN": "A"})
+    lib.get_library()["CCO"] = "B"
+    assert dict(lib) == {"CCN": "A"}
+
+
+# --------------------------------------------------------------------------- #
+# ReactionPipeline construction
+# --------------------------------------------------------------------------- #
+def test_init_canonicalizes_drops_invalid_and_copies_input(caplog):
+    data = {"OCC": "EtOH", "CCO": "dup", "not_a_smiles": "bad"}
+    snapshot = dict(data)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(data)
+    assert p.to_dict() == {"CCO": "EtOH"}
+    assert data == snapshot
+    assert "1 unparseable, 1 duplicate" in caplog.text
+    assert p.history == [] and p.records == () and len(p) == 1
+
+
+def test_init_rejects_non_mapping():
+    with pytest.raises(TypeError, match="Mapping"):
+        ReactionPipeline(["CCO"])  # type: ignore[arg-type]
+
+
+def test_init_accepts_bblibrary():
+    p = ReactionPipeline(BBLibrary.from_dict({"CCN": "A"}))
+    assert p.to_dict() == {"CCN": "A"}
+
+
+# --------------------------------------------------------------------------- #
+# react
+# --------------------------------------------------------------------------- #
+def test_react_records_and_library(acids, amines):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    by_name = {r.name: r for r in p.records}
+    assert set(by_name) == {"NicOH_EtNH2", "NicOH_BocPip"}
+    rec = by_name["NicOH_EtNH2"]
+    assert rec == ProductRecord(
+        name="NicOH_EtNH2",
+        reactant_a=NICOTINIC_ACID,
+        reactant_a_name="NicOH",
+        reactant_b=canon(ETHYLAMINE),
+        reactant_b_name="EtNH2",
+        reaction_name="amide_coupling",
+        product=rec.product,
+    )
+    assert canon(rec.product) == N_ETHYL_AMIDE
+    assert rec.deprotected == "" and rec.final == rec.product
+    assert p.to_dict() == {r.product: r.name for r in p.records}
+    assert p.history == ["react(amide_coupling)"]
+
+
+def test_react_does_not_modify_receiver_or_inputs(acids, amines):
+    acids_in, amines_in = dict(acids), dict(amines)
+    p0 = ReactionPipeline(acids)
+    p1 = p0.react(amines, reaction_list=AMIDE)
+    assert p1 is not p0
+    assert p0.to_dict() == acids and p0.records == () and p0.history == []
+    assert acids == acids_in and amines == amines_in
+
+
+def test_react_name_sep(acids, amines):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE, name_sep="+")
+    assert {r.name for r in p.records} == {"NicOH+EtNH2", "NicOH+BocPip"}
+
+
+def test_react_empty_partner_gives_empty_pipeline(acids, caplog):
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(acids).react({}, reaction_list=AMIDE)
+    assert len(p) == 0 and p.records == ()
+    assert "empty input" in caplog.text
+
+
+def test_react_matches_direct_enumerator(acids, amines):
+    """Records equal a hand-written loop over ReactionEnumerator."""
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    with ReactionEnumerator(reaction_list=AMIDE, n_cores=1) as enumerator:
+        results = enumerator.enumerate_pairs_lazy(
+            [(a, b) for a in acids for b in amines], sort_reactants=False
+        )
+        expected = sorted(
+            (f"{acids[r.reactant_a]}_{amines[r.reactant_b]}", r.reaction_name, prod)
+            for r in results
+            for prod in r.products
+        )
+    got = sorted((r.name, r.reaction_name, r.product) for r in p.records)
+    assert got == expected and got
+
+
+def test_react_caches_keys_between_steps(acids, amines, monkeypatch):
+    calls: list[list[str]] = []
+    real = pipeline_mod.preprocess_smiles
+
+    def spy(smiles, keygen, *args, **kwargs):
+        calls.append(list(smiles))
+        return real(smiles, keygen, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "preprocess_smiles", spy)
+    p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    p1.react(amines, reaction_list=AMIDE)
+    assert set(calls[0]) == set(acids) | set(amines)
+    # second step only classifies the new products; amines are cached
+    assert set(calls[1]) == set(p1.to_dict())
+    assert not set(calls[1]) & set(amines)
+
+
+def test_react_progress_bar_counts_all_pairs(capsys):
+    acid_smiles = ["OC(=O)c1cccnc1", "OC(=O)c1ccccc1", "OC(=O)CC", "OC(=O)c1ccco1", "OC(=O)C1CC1"]
+    lib = {canon(s): f"acid{i}" for i, s in enumerate(acid_smiles)}
+    partner = {canon(ETHYLAMINE): "EtNH2", BOC_PIPERAZINE: "BocPip", canon("NC1CCCC1"): "cPent"}
+    shown = ReactionPipeline(lib).react(partner, reaction_list=AMIDE, chunk_size=4)
+    err = capsys.readouterr().err
+    assert "15/15" in err and "react(amide_coupling)" in err  # 5 x 3 pairs, last chunk partial
+    assert len(shown) > 0 and f"products={len(shown)}" in err
+    quiet = ReactionPipeline(lib).react(partner, reaction_list=AMIDE, chunk_size=4, progress=False)
+    assert capsys.readouterr().err == ""
+    assert quiet.to_dict() == shown.to_dict() and quiet.records == shown.records
+    # chunking does not change the result
+    big = ReactionPipeline(lib).react(partner, reaction_list=AMIDE, progress=False)
+    assert big.records == shown.records
+
+
+def test_react_rejects_bad_chunk_size(acids, amines):
+    with pytest.raises(ValueError, match="chunk_size"):
+        ReactionPipeline(acids).react(amines, reaction_list=AMIDE, chunk_size=0)
+
+
+def test_react_parallel_matches_serial(acids, amines):
+    serial = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    parallel = ReactionPipeline(acids).react(amines, reaction_list=AMIDE, n_cores=2)
+    assert sorted(map(repr, parallel.records)) == sorted(map(repr, serial.records))
+
+
+# --------------------------------------------------------------------------- #
+# deprotect
+# --------------------------------------------------------------------------- #
+def test_deprotect_updates_library_and_records(acids, amines):
+    p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    p2 = p1.deprotect()
+    rec = {r.name: r for r in p2.records}
+    assert canon(rec["NicOH_BocPip"].deprotected) == ACYL_PIPERAZINE
+    assert rec["NicOH_EtNH2"].deprotected == ""
+    assert set(map(canon, p2.to_dict())) == {ACYL_PIPERAZINE, N_ETHYL_AMIDE}
+    assert p2.history == ["react(amide_coupling)", "deprotect"]
+    # receiver untouched
+    assert all(r.deprotected == "" for r in p1.records)
+    assert BOC_AMIDE in set(map(canon, p1.to_dict()))
+
+
+N_ACYL_ACIDS = {canon(ACETIC_ACID): "AcOH", canon("OC(=O)c1ccccc1"): "BzOH"}
+N_ACYL_PRODUCTS = {canon("CCNC(C)=O"), canon("CCNC(=O)c1ccccc1")}
+
+
+def test_default_deprotect_keeps_n_acyl_amide_products():
+    """Amides formed by amide_coupling with acetic/benzoic acid survive deprotect()."""
+    p = ReactionPipeline(N_ACYL_ACIDS).react({canon(ETHYLAMINE): "EtNH2"}, reaction_list=AMIDE)
+    assert set(map(canon, p.to_dict())) == N_ACYL_PRODUCTS
+    d = p.deprotect()
+    assert set(map(canon, d.to_dict())) == N_ACYL_PRODUCTS
+    assert all(r.deprotected == "" for r in d.records)
+
+
+def test_deprotect_include_n_acyl_strips_amides():
+    """Opting back in to the N-Ac/N-Bz rules cleaves those amides."""
+    from rxnpipeline import get_deprotections
+
+    p = ReactionPipeline(N_ACYL_ACIDS).react({canon(ETHYLAMINE): "EtNH2"}, reaction_list=AMIDE)
+    d = p.deprotect(get_deprotections(include_n_acyl=True))
+    assert set(map(canon, d.to_dict())) == {canon(ETHYLAMINE)}
+
+
+def test_default_deprotect_keeps_pmp_amine_products():
+    """SNAr products of p-anisidine keep their 4-methoxyphenyl group by default."""
+    from rxnpipeline import get_deprotections
+
+    p = ReactionPipeline({canon("Fc1ccc(C#N)cn1"): "FPyCN"}).react(
+        {canon("COc1ccc(N)cc1"): "pAnis"}, reaction_list=["snar_amine"]
+    )
+    product = canon("COc1ccc(Nc2ccc(C#N)cn2)cc1")
+    assert set(map(canon, p.to_dict())) == {product}
+    d = p.deprotect()
+    assert set(map(canon, d.to_dict())) == {product}
+    assert all(r.deprotected == "" for r in d.records)
+    # opting in removes the PMP group
+    d_pmp = p.deprotect(get_deprotections(include_pmp=True))
+    assert set(map(canon, d_pmp.to_dict())) == {canon("Nc1ccc(C#N)cn1")}
+
+
+def test_deprotect_on_starting_library_merges_duplicates():
+    p = ReactionPipeline({BOC_PIPERAZINE: "Boc", canon("C1CNCCN1"): "free"}).deprotect()
+    assert p.to_dict() == {canon("C1CNCCN1"): "Boc"}
+
+
+def test_deprotect_failure_keeps_original_and_logs(caplog):
+    p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {"not_a_smiles": "bad"}, "inject")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        out = p.deprotect()
+    assert out.to_dict() == {"not_a_smiles": "bad"}
+    assert "Deprotection failed" in caplog.text
+
+
+def test_deprotect_custom_rules_empty_is_noop(acids, amines):
+    p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    p2 = p1.deprotect(deprotections=[])
+    assert all(r.deprotected == "" for r in p2.records)
+    assert p2.to_dict() == p1.to_dict()
+
+
+# --------------------------------------------------------------------------- #
+# react: duplicate products
+# --------------------------------------------------------------------------- #
+BROMO_PYRIDINE = Chem.CanonSmiles("Brc1ccc(Cl)nc1")
+SNAR_BH_PRODUCT = Chem.CanonSmiles("CCNc1ccc(Br)cn1")  # from both B-H and snar_amine
+
+
+def test_react_unique_drops_reversed_pair_duplicates(caplog):
+    """Overlapping libraries give A_B and B_A routes to one product; only the first is kept."""
+    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2"}
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(mix).react(mix, reaction_list=AMIDE)
+    assert [(r.name, canon(r.product)) for r in p.records] == [("NicOH_EtNH2", N_ETHYL_AMIDE)]
+    assert p.to_dict() == {N_ETHYL_AMIDE: "NicOH_EtNH2"}
+    assert "1 duplicate routes dropped" in caplog.text
+
+
+def test_react_unique_false_keeps_every_route():
+    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2"}
+    p = ReactionPipeline(mix).react(mix, reaction_list=AMIDE, unique=False)
+    assert sorted(r.name for r in p.records) == ["EtNH2_NicOH", "NicOH_EtNH2"]
+    assert {canon(r.product) for r in p.records} == {N_ETHYL_AMIDE}
+    assert p.to_dict() == {N_ETHYL_AMIDE: p.records[0].name}  # library: first route's name
+
+
+def test_react_unique_drops_same_pair_other_reaction():
+    """One pair, two reactions (B-H and snar_amine) giving the same product."""
+    a, b = {canon(ETHYLAMINE): "EtNH2"}, {BROMO_PYRIDINE: "BrPy"}
+    every = ReactionPipeline(a).react(b, reaction_list=["B-H", "snar_amine"], unique=False)
+    routes = [r.reaction_name for r in every.records if canon(r.product) == SNAR_BH_PRODUCT]
+    assert sorted(routes) == ["B-H", "snar_amine"]  # precondition: a real duplicate
+
+    p = ReactionPipeline(a).react(b, reaction_list=["B-H", "snar_amine"])
+    products = [r.product for r in p.records]
+    assert len(products) == len(set(products)) == len(p)
+    assert set(products) == set(every.to_dict())
+    first = next(r for r in every.records if r.product == p.records[0].product)
+    assert p.records[0] == first  # the first enumerated route is kept
+
+
+def test_react_unique_records_match_library_on_large_mix():
+    mix = {
+        NICOTINIC_ACID: "NicOH",
+        canon(ETHYLAMINE): "EtNH2",
+        BROMO_PYRIDINE: "BrPy",
+        canon("OB(O)c1ccccc1"): "PhB",
+        canon("Nc1ccc(Br)cc1"): "BrAn",
+    }
+    p = ReactionPipeline(mix).react(mix)
+    every = ReactionPipeline(mix).react(mix, unique=False)
+    assert len(every.records) > len(p.records)
+    assert {r.product: r.name for r in p.records} == p.to_dict() == every.to_dict()
+
+
+# --------------------------------------------------------------------------- #
+# unique
+# --------------------------------------------------------------------------- #
+def test_unique_after_deprotect_merges_records(caplog):
+    """Boc-piperazine and piperazine products become one structure after deprotect()."""
+    amines = {BOC_PIPERAZINE: "BocPip", canon("C1CNCCN1"): "Pip"}
+    d = ReactionPipeline({NICOTINIC_ACID: "NicOH"}).react(amines, reaction_list=AMIDE).deprotect()
+    assert sorted(r.name for r in d.records) == ["NicOH_BocPip", "NicOH_Pip"]
+    assert len(d) == 1  # precondition: library merged, records not
+
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        u = d.unique()
+    assert [canon(r.final) for r in u.records] == [ACYL_PIPERAZINE]
+    assert u.records[0] == d.records[0]  # first record kept, unchanged
+    assert u.records[0].name == u.to_dict()[u.records[0].final]  # matches library name
+    assert u.to_dict() == d.to_dict()
+    assert u.history == [*d.history, "unique"]
+    assert "1 duplicates removed" in caplog.text
+    assert len(d.records) == 2  # receiver untouched
+
+
+def test_unique_writes_one_csv_row_per_structure(tmp_path):
+    amines = {BOC_PIPERAZINE: "BocPip", canon("C1CNCCN1"): "Pip"}
+    d = ReactionPipeline({NICOTINIC_ACID: "NicOH"}).react(amines, reaction_list=AMIDE).deprotect()
+    d.write_csv(tmp_path / "all.csv", properties=False)
+    d.unique().write_csv(tmp_path / "uniq.csv", properties=False)
+    assert len(read_csv(tmp_path / "all.csv")) == 2
+    assert [row["name"] for row in read_csv(tmp_path / "uniq.csv")] == [d.records[0].name]
+
+
+def test_unique_matches_react_unique():
+    """react(unique=False).unique() == react() (default unique=True)."""
+    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2", BROMO_PYRIDINE: "BrPy"}
+    a = ReactionPipeline(mix).react(mix)
+    b = ReactionPipeline(mix).react(mix, unique=False).unique()
+    assert b.records == a.records
+    assert b.to_dict() == a.to_dict()
+
+
+def test_unique_is_noop_without_duplicates_or_records(acids, amines):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    assert p.unique().records == p.records
+    start = ReactionPipeline(acids)
+    assert start.unique().records == ()
+    assert start.unique().to_dict() == start.to_dict()
+
+
+# --------------------------------------------------------------------------- #
+# filter / pipe
+# --------------------------------------------------------------------------- #
+def test_filter_drops_library_entries_and_records(acids, amines):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    f = p.filter(lambda smi, name: name.endswith("EtNH2"), name="only_et")
+    assert list(f.to_dict().values()) == ["NicOH_EtNH2"]
+    assert [r.name for r in f.records] == ["NicOH_EtNH2"]
+    assert f.history[-1] == "only_et"
+    assert len(p) == 2
+
+
+def test_pipe_receives_copy_and_validates_return():
+    p = ReactionPipeline({"CCO": "EtOH"})
+
+    def mutate(lib):
+        lib["CCN"] = "x"
+        return lib
+
+    q = p.pipe(mutate)
+    assert p.to_dict() == {"CCO": "EtOH"}
+    assert q.to_dict() == {"CCO": "EtOH", "CCN": "x"}
+    assert q.history == ["mutate"]
+    with pytest.raises(TypeError, match="Mapping"):
+        p.pipe(lambda lib: list(lib), name="bad")  # type: ignore[arg-type, return-value]
+
+
+# --------------------------------------------------------------------------- #
+# write_csv
+# --------------------------------------------------------------------------- #
+def test_write_csv_product_rows(acids, amines, tmp_path):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    out = tmp_path / "nested" / "products.csv"
+    assert p.write_csv(out) is p
+    rows = read_csv(out)
+    assert tuple(rows[0]) == CSV_COLUMNS
+    assert len(rows) == len(p.records)
+    for row, rec in zip(rows, p.records, strict=True):
+        assert row["name"] == rec.name
+        assert row["reactant_a"] == rec.reactant_a
+        assert row["reactant_b_name"] == rec.reactant_b_name
+        assert row["product"] == rec.product
+        assert row["deprotected"] == rec.deprotected
+        expected = compute_properties(rec.final)
+        assert [row[c] for c in PROPERTY_COLUMNS] == [str(v) for v in expected]
+
+
+def test_write_csv_before_reaction(tmp_path):
+    out = tmp_path / "start.csv"
+    ReactionPipeline({"CCO": "EtOH"}).write_csv(out)
+    (row,) = read_csv(out)
+    assert row["name"] == "EtOH" and row["product"] == "CCO"
+    assert row["reactant_a"] == row["reaction_name"] == row["deprotected"] == ""
+    assert row["heavy_atoms"] == "3"
+
+
+def test_write_csv_without_properties(tmp_path):
+    out = tmp_path / "np.csv"
+    ReactionPipeline({"CCO": "EtOH"}).write_csv(out, properties=False)
+    (row,) = read_csv(out)
+    assert all(row[c] == "" for c in PROPERTY_COLUMNS)
+
+
+def test_write_csv_counts_missing_properties(tmp_path, caplog):
+    p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {"not_a_smiles": "bad"}, "inject")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p.write_csv(tmp_path / "bad.csv")
+    assert "properties missing for 1 of 1 rows" in caplog.text
+
+
+def test_write_csv_relative_path_warns(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        ReactionPipeline({"CCO": "EtOH"}).write_csv("rel.csv")
+    assert (tmp_path / "rel.csv").is_file()
+    assert "Relative output path" in caplog.text
+
+
+def test_write_csv_directory_path_raises(tmp_path):
+    with pytest.raises(IsADirectoryError):
+        ReactionPipeline({"CCO": "EtOH"}).write_csv(tmp_path)
+
+
+# --------------------------------------------------------------------------- #
+# write_sdf
+# --------------------------------------------------------------------------- #
+def read_sdf(path: Path) -> list[Chem.Mol]:
+    mols = list(Chem.SDMolSupplier(str(path), sanitize=True, removeHs=False))
+    assert all(m is not None for m in mols)
+    return mols
+
+
+def test_write_sdf_matches_csv(acids, amines, tmp_path):
+    """Every SDF record carries all CSV columns, with the same values, in order."""
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    assert any(r.deprotected for r in p.records)  # precondition: covers deprotected rows
+    assert p.write_sdf(tmp_path / "nested" / "products.sdf") is p
+    p.write_csv(tmp_path / "products.csv")
+    mols = read_sdf(tmp_path / "nested" / "products.sdf")
+    rows = read_csv(tmp_path / "products.csv")
+    assert len(mols) == len(rows) == len(p.records)
+    for mol, row, rec in zip(mols, rows, p.records, strict=True):
+        assert list(mol.GetPropNames()) == list(CSV_COLUMNS)
+        assert {c: mol.GetProp(c) for c in CSV_COLUMNS} == row
+        assert mol.GetProp("_Name") == rec.name
+        assert Chem.MolToSmiles(mol) == canon(rec.final)  # structure is the final one
+        assert mol.GetNumConformers() == 1 and not mol.GetConformer().Is3D()
+        assert abs(mol.GetConformer().GetPositions()).sum() > 0  # real 2D layout, not all zeros
+
+
+def test_write_sdf_before_reaction_and_without_properties(tmp_path):
+    out = tmp_path / "start.sdf"
+    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out)
+    (mol,) = read_sdf(out)
+    assert mol.GetProp("_Name") == mol.GetProp("name") == "EtOH"
+    assert mol.GetProp("product") == "CCO" and mol.GetProp("reaction_name") == ""
+    assert mol.GetProp("heavy_atoms") == "3"
+
+    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out, properties=False)
+    (mol,) = read_sdf(out)
+    assert all(mol.GetProp(c) == "" for c in PROPERTY_COLUMNS)
+
+
+def test_write_sdf_keeps_unparseable_records(tmp_path, caplog):
+    p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {**lib, "not_a_smiles": "bad"}, "inject")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p.write_sdf(tmp_path / "bad.sdf")
+    mols = read_sdf(tmp_path / "bad.sdf")
+    assert [m.GetProp("_Name") for m in mols] == ["EtOH", "bad"]
+    assert mols[1].GetNumAtoms() == 0 and mols[1].GetProp("product") == "not_a_smiles"
+    assert "1 of 2 records have an unparseable structure" in caplog.text
+    assert "properties missing for 1 of 2 records" in caplog.text
+
+
+def test_write_sdf_directory_path_raises(tmp_path):
+    with pytest.raises(IsADirectoryError):
+        ReactionPipeline({"CCO": "EtOH"}).write_sdf(tmp_path)
+
+
+# --------------------------------------------------------------------------- #
+# write_smi
+# --------------------------------------------------------------------------- #
+def test_write_smi_round_trip(acids, amines, tmp_path):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    out = tmp_path / "products.smi"
+    assert p.write_smi(out, header=True) is p
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "SMILES Name" and len(lines) == len(p) + 1
+    supplier = Chem.SmilesMolSupplier(str(out), delimiter=" ", titleLine=True)
+    back = {Chem.MolToSmiles(m): m.GetProp("_Name") for m in supplier}
+    assert back == p.to_dict()
+
+
+def test_write_smi_custom_delimiter_no_header(tmp_path):
+    out = tmp_path / "x.smi"
+    ReactionPipeline({"CCO": "EtOH"}).write_smi(out, delimiter="\t")
+    assert out.read_text(encoding="utf-8") == "CCO\tEtOH\n"
+
+
+def test_write_smi_warns_on_names_with_whitespace(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        ReactionPipeline({"CCO": "ethyl alcohol"}).write_smi(tmp_path / "w.smi")
+    assert "1 names contain the delimiter" in caplog.text
+
+
+@pytest.mark.parametrize("delimiter", ["", "\n"])
+def test_write_smi_invalid_delimiter(tmp_path, delimiter):
+    with pytest.raises(ValueError, match="delimiter"):
+        ReactionPipeline({"CCO": "EtOH"}).write_smi(tmp_path / "x.smi", delimiter=delimiter)
+
+
+# --------------------------------------------------------------------------- #
+# chaining
+# --------------------------------------------------------------------------- #
+def test_two_step_chain_uses_products_as_next_reactants(acids, amines):
+    """Step-2 A reactants are the deprotected step-1 products, named after them."""
+    p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    lib1 = p1.to_dict()
+    assert ACYL_PIPERAZINE in set(map(canon, lib1))  # free NH after Boc removal
+    p2 = p1.react(acids, reaction_list=AMIDE)
+    assert p2.records
+    assert {r.reactant_a for r in p2.records} <= set(lib1)
+    assert all(r.reactant_a_name == lib1[r.reactant_a] for r in p2.records)
+    assert p2.history == ["react(amide_coupling)", "deprotect", "react(amide_coupling)"]
+    # step 2 equals a direct enumeration of (step-1 library x acids)
+    with ReactionEnumerator(reaction_list=AMIDE, n_cores=1) as enumerator:
+        results = enumerator.enumerate_pairs_lazy(
+            [(a, b) for a in lib1 for b in acids], sort_reactants=False
+        )
+        expected = sorted(
+            (f"{lib1[r.reactant_a]}_{acids[r.reactant_b]}", r.reaction_name, prod)
+            for r in results
+            for prod in r.products
+        )
+    assert sorted((r.name, r.reaction_name, r.product) for r in p2.records) == expected
+    # the re-acylated piperazine is among the products
+    assert DIACYL_PIPERAZINE in {canon(r.product) for r in p2.records}
+
+
+def test_deprotect_matches_deprotect_smiles(acids, amines):
+    p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    for r in p.records:
+        assert r.final == deprotect_smiles(r.product)
+
+
+# --------------------------------------------------------------------------- #
+# Reaction and reaction_list handling
+# --------------------------------------------------------------------------- #
+N_ALK_SMARTS = "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]"
+N_ALK = Reaction("n_alkylation", N_ALK_SMARTS)
+BENZYL_BROMIDE = Chem.CanonSmiles("BrCc1ccccc1")
+N_BENZYL_ETHYLAMINE = Chem.CanonSmiles("CCNCc1ccccc1")
+
+
+def _amine_and_halide():
+    return ReactionPipeline({canon(ETHYLAMINE): "EtNH2"}), {BENZYL_BROMIDE: "BnBr"}
+
+
+def test_reaction_validates_smarts_and_name():
+    assert N_ALK.name == "n_alkylation" and N_ALK.smarts == N_ALK_SMARTS
+    with pytest.raises(ValueError, match="non-empty"):
+        Reaction(" ", N_ALK_SMARTS)
+    with pytest.raises(ValueError, match="bundled reaction"):
+        Reaction("amide_coupling", N_ALK_SMARTS)
+    with pytest.raises(ValueError, match="Invalid reaction SMARTS"):
+        Reaction("bad", "not a smarts")
+    with pytest.raises(ValueError, match="2 reactant templates"):
+        Reaction("one_component", "[C:1]Br>>[C:1]O")
+    with pytest.raises(ValueError, match="2 reactant templates"):
+        Reaction("three_component", "[N:1].[C:2]Br.[O:3]>>[N:1][C:2]")
+    with pytest.raises(AttributeError):  # frozen
+        N_ALK.name = "other"  # type: ignore[misc]
+
+
+def test_react_custom_reaction_only():
+    p, halide = _amine_and_halide()
+    out = p.react(halide, reaction_list=N_ALK)
+    assert set(out.to_dict()) == {N_BENZYL_ETHYLAMINE}
+    assert {r.reaction_name for r in out.records} == {"n_alkylation"}
+    assert out.history == ["react(custom: n_alkylation)"]
+
+
+def test_react_custom_dict_shorthand_equals_reaction():
+    p, halide = _amine_and_halide()
+    a = p.react(halide, reaction_list=N_ALK)
+    b = p.react(halide, reaction_list={"n_alkylation": N_ALK_SMARTS})
+    assert a.to_dict() == b.to_dict() and a.records == b.records and a.history == b.history
+
+
+def test_react_custom_only_runs_no_bundled_reactions(monkeypatch):
+    """A custom-only reaction_list never starts smartreact's ReactionEnumerator."""
+    bundled: list[dict] = []
+    custom: list[dict] = []
+    real_bundled = pipeline_mod.ReactionEnumerator
+    real_custom = pipeline_mod.CustomReactionEnumerator
+
+    def spy_bundled(**kwargs):
+        bundled.append(kwargs)
+        return real_bundled(**kwargs)
+
+    def spy_custom(reactions, **kwargs):
+        custom.append(dict(reactions))
+        return real_custom(reactions, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "ReactionEnumerator", spy_bundled)
+    monkeypatch.setattr(pipeline_mod, "CustomReactionEnumerator", spy_custom)
+    p, halide = _amine_and_halide()
+    p.react(halide, reaction_list=N_ALK)
+    assert bundled == []
+    assert custom == [{"n_alkylation": N_ALK_SMARTS}]
+    p.react(halide, reaction_list=["all", N_ALK])
+    assert [kw["reaction_list"] for kw in bundled] == ["all"]
+    assert len(custom) == 2
+    p.react(halide, reaction_list="all")
+    assert len(custom) == 2, "no custom enumerator without custom reactions"
+
+
+def test_react_mixed_bundled_and_custom(acids, amines):
+    halides = {BENZYL_BROMIDE: "BnBr"}
+    lib = ReactionPipeline({**acids, canon(ETHYLAMINE): "EtNH2"})
+    mixed = lib.react({**amines, **halides}, reaction_list=["amide_coupling", N_ALK])
+    reactions = {r.reaction_name for r in mixed.records}
+    assert {"amide_coupling", "n_alkylation"} <= reactions
+    assert reactions <= {"amide_coupling", "n_alkylation"}
+    assert N_BENZYL_ETHYLAMINE in mixed.to_dict()
+    assert mixed.history == ["react(amide_coupling; custom: n_alkylation)"]
+    # the bundled part alone gives the same amide products
+    amide_only = lib.react({**amines, **halides}, reaction_list="amide_coupling")
+    assert set(amide_only.to_dict()) == {
+        r.product for r in mixed.records if r.reaction_name == "amide_coupling"
+    }
+
+
+def test_react_single_bundled_name_string(acids, amines):
+    a = ReactionPipeline(acids).react(amines, reaction_list="amide_coupling")
+    b = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    assert a.to_dict() == b.to_dict() and a.history == b.history == ["react(amide_coupling)"]
+
+
+@pytest.mark.parametrize(
+    ("reaction_list", "error", "match"),
+    [
+        (["amide_couplng"], ValueError, "Unknown reaction name"),
+        ("amide_couplng", ValueError, "Unknown reaction name"),
+        ([N_ALK_SMARTS], ValueError, "looks like reaction SMARTS"),
+        (N_ALK_SMARTS, ValueError, "looks like reaction SMARTS"),
+        ([], ValueError, "selects no reactions"),
+        ({}, ValueError, "selects no reactions"),
+        ([N_ALK, Reaction("n_alkylation", "[N:1].[C:2]I>>[N:1][C:2]")], ValueError, "Two custom"),
+        ([42], TypeError, "reaction_list items"),
+    ],
+)
+def test_react_rejects_bad_reaction_list(reaction_list, error, match):
+    p, halide = _amine_and_halide()
+    with pytest.raises(error, match=match):
+        p.react(halide, reaction_list=reaction_list)
+
+
+def test_react_errors_before_key_generation():
+    """A bad reaction_list fails fast, even with an empty partner."""
+    p, _ = _amine_and_halide()
+    with pytest.raises(ValueError, match="Unknown reaction name"):
+        p.react({}, reaction_list=["nope"])
+
+
+def test_react_duplicate_entries_are_merged():
+    p, halide = _amine_and_halide()
+    out = p.react(halide, reaction_list=["amide_coupling", N_ALK, "amide_coupling", N_ALK])
+    assert out.history == ["react(amide_coupling; custom: n_alkylation)"]
+
+
+def test_react_custom_reactions_keyword_is_deprecated():
+    p, halide = _amine_and_halide()
+    with pytest.warns(DeprecationWarning, match="every bundled reaction runs as well"):
+        old = p.react(halide, custom_reactions={"n_alkylation": N_ALK_SMARTS})
+    assert N_BENZYL_ETHYLAMINE in old.to_dict()
+    assert old.history == ["react(all; custom: n_alkylation)"]
+    with pytest.warns(DeprecationWarning) as record:
+        same = p.react(halide, reaction_list=[], custom_reactions={"n_alkylation": N_ALK_SMARTS})
+    assert "every bundled reaction" not in str(record[0].message)
+    new = p.react(halide, reaction_list=N_ALK)
+    assert same.to_dict() == new.to_dict() and same.history == new.history
+
+
+# --------------------------------------------------------------------------- #
+# find_reactions
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("a", "b", "product", "expected"),
+    [
+        ("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1", ["amide_coupling"]),
+        ("Oc1ccccc1", "BrCC", "CCOc1ccccc1", ["williamson"]),
+        ("NCC", "O=C=Nc1ccccc1", "CCNC(=O)Nc1ccccc1", ["urea_formation"]),
+        ("Brc1ccc(C)cc1", "OB(O)c1ccccc1", "Cc1ccc(-c2ccccc2)cc1", ["suzuki"]),
+        ("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", []),
+    ],
+)
+def test_find_reactions_bundled(a, b, product, expected):
+    assert find_reactions(a, b, product) == expected
+    assert find_reactions(b, a, product) == expected  # reactant order does not matter
+
+
+def test_find_reactions_accepts_non_canonical_smiles():
+    assert find_reactions("C(C)N", "c1ncccc1C(O)=O", "O=C(NCC)c1cccnc1") == ["amide_coupling"]
+
+
+def test_find_reactions_agrees_with_react():
+    """Every product react() makes is found by find_reactions with its reaction."""
+    lib = {BROMO_PYRIDINE: "BrClPy"}
+    out = ReactionPipeline(lib).react({canon(ETHYLAMINE): "EtNH2"}, unique=False)
+    assert out.records
+    for r in out.records:
+        assert r.reaction_name in find_reactions(r.reactant_a, r.reactant_b, r.product)
+
+
+def test_find_reactions_wrong_product_matches_nothing():
+    assert find_reactions("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1ccccc1") == []
+
+
+def test_find_reactions_custom_and_restricted_lists():
+    a, b, p = canon(ETHYLAMINE), BENZYL_BROMIDE, N_BENZYL_ETHYLAMINE
+    assert find_reactions(a, b, p, N_ALK) == ["n_alkylation"]
+    assert find_reactions(b, a, p, N_ALK) == ["n_alkylation"]  # either order
+    assert find_reactions(a, b, p, ["all", N_ALK]) == ["n_alkylation"]
+    assert find_reactions(a, b, p, {"n_alkylation": N_ALK_SMARTS}) == ["n_alkylation"]
+    amide = ("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1")
+    assert find_reactions(*amide, ["amide_coupling", N_ALK]) == ["amide_coupling"]
+    assert find_reactions(*amide, "suzuki") == []
+
+
+def test_find_reactions_bundled_before_custom():
+    amide_too = Reaction("my_amide", "[C:1](=O)[OH].[NX3;H2:2]>>[C:1](=O)[N:2]")
+    amide = ("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1")
+    assert find_reactions(*amide, ["all", amide_too]) == ["amide_coupling", "my_amide"]
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (("not_smiles", "NCC", "CC"), "reactant a"),
+        (("NCC", "", "CC"), "reactant b"),
+        (("NCC", "CC", "C1CC"), "product"),
+        (("NCC", "CC", "CC", ["nope"]), "Unknown reaction name"),
+    ],
+)
+def test_find_reactions_errors(args, match):
+    with pytest.raises(ValueError, match=match):
+        find_reactions(*args)
