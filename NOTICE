@@ -8,9 +8,8 @@ Apache License, Version 2.0 (Copyright 2026 Fabian Krüger).
 
 rxnpipeline depends on smartreact at upstream commit a87275a ("Merge pull
 request #7 from mattball30/sort-reactants-option") and uses only its public
-API. It does not include or modify any smartreact source file: the smartreact
-files in this repository outside the rxnpipeline/ folder are identical to that
-upstream commit.
+API. It does not include or modify any smartreact source file: smartreact is
+installed as a dependency from that upstream commit.
 
 Parts of rxnpipeline were first written as changes to smartreact and then
 moved into this package (pipeline, deprotection, custom reactions and the

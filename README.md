@@ -17,19 +17,60 @@ public API, without changing it, to add:
 * **Reaction catalogue**: `available_reactions()` and `print_reactions()` list
   the reactions bundled with smartreact.
 
-The smartreact files in this repository outside the `rxnpipeline/` folder are
-identical to upstream commit `a87275a`.
+This repository holds only rxnpipeline. smartreact is not included or
+modified; it is installed as a dependency from upstream commit `a87275a`.
 
 ### Installation
 
 ```bash
-pip install "rxnpipeline @ git+https://github.com/sunghunbae/smartreact#subdirectory=rxnpipeline"
+pip install "rxnpipeline @ git+https://github.com/sunghunbae/rxnpipeline"
 ```
 
 This also installs smartreact from upstream commit
 [`a87275a`](https://github.com/MolecularAI/smartreact/commit/a87275ab83f7d0726d1c0756369ea99dcb84b71b).
 rxnpipeline needs `ReactionEnumerator(sort_reactants=...)`, which is not in
 smartreact 2.0.1 on PyPI.
+
+#### With pixi
+
+[pixi](https://pixi.sh) installs Python (3.10 to 3.14), RDKit and tqdm from
+conda-forge, smartreact from the pinned upstream commit, and rxnpipeline in
+editable mode.
+The settings are in the `[tool.pixi]` tables of `pyproject.toml`.
+
+1. Install pixi (see the [pixi installation guide](https://pixi.sh/latest/installation/)
+   for other options):
+
+   ```bash
+   curl -fsSL https://pixi.sh/install.sh | sh          # Linux, macOS
+   # or: winget install prefix-dev.pixi                 # Windows
+   ```
+
+2. Clone the repository and create an environment:
+
+   ```bash
+   git clone https://github.com/sunghunbae/rxnpipeline.git
+   cd rxnpipeline
+   pixi install              # default environment: runtime dependencies only
+   pixi install -e dev       # adds pytest, ruff and mypy
+   ```
+
+3. Use it:
+
+   ```bash
+   pixi run python my_script.py   # run a script in the default environment
+   pixi shell                     # or open a shell with the environment active
+   pixi run -e notebook jupyter lab
+   ```
+
+| Environment | Contents |
+| --- | --- |
+| `default` | Python, RDKit, tqdm, smartreact, rxnpipeline |
+| `dev` | `default` + pytest, ruff, mypy (the `dev` extra, from PyPI) |
+| `notebook` | `dev` + Jupyter, ipywidgets |
+
+All environments share one solve group, so they get the same versions of the
+shared packages.
 
 ### Multi-step pipelines
 
@@ -76,7 +117,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `react(partner, reaction_list="all", *, n_cores, unique=True, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps one record per product unless `unique=False`; shows a progress bar (pairs done, rate, time left, products) unless `progress=False` |
+| `react(partner, reaction_list="all", *, n_cores=1, unique=True, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps one record per product unless `unique=False`; shows a progress bar (pairs done, rate, time left, products) unless `progress=False` |
 | `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
@@ -105,7 +146,7 @@ n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1]
 p.react(halides, reaction_list=n_alk)                   # custom only
 p.react(halides, reaction_list=["snar_amine", n_alk])   # bundled + custom
 p.react(halides, reaction_list=["all", n_alk])          # every bundled reaction + custom
-p.react(halides, reaction_list={"n_alkylation": "..."}) # dict shorthand, custom only
+p.react(halides, reaction_list={"n_alkylation": n_alk.smarts})  # dict shorthand, custom only
 ```
 
 `Reaction` checks its SMARTS when it is created (it must parse and have two
@@ -123,9 +164,12 @@ returns smartreact `ReactionResult` objects:
 from rxnpipeline import CustomReactionEnumerator
 
 custom = {"n_alkylation": "[NX3;H1,H2:1].[C:2][Br,Cl,I]>>[N:1][C:2]"}
-with CustomReactionEnumerator(custom, n_cores=4) as enumerator:
-    results = enumerator.enumerate_pairs([("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")],
-                                         parallel=True)
+
+if __name__ == "__main__":  # required in scripts with parallel=True
+    with CustomReactionEnumerator(custom, n_cores=4) as enumerator:
+        results = enumerator.enumerate_pairs(
+            [("NC1=CC=C(P(C)(C)=O)C=C1OC", "BrCC#C")], parallel=True
+        )
 ```
 
 Starter recipes for reactions not in the bundled set:
@@ -231,10 +275,21 @@ rxnpipeline does not apply it.
 From the repository root:
 
 ```bash
-pip install -e ./rxnpipeline[dev]
-cd rxnpipeline
+pip install -e ".[dev]"
 pytest
 ruff check src tests && ruff format --check src tests && mypy
+```
+
+With pixi, the same checks are tasks of the `dev` feature (`-e dev` picks the
+environment, since the `notebook` environment has the tasks too):
+
+```bash
+pixi run -e dev test           # pytest
+pixi run -e dev lint           # ruff check src tests
+pixi run -e dev format-check   # ruff format --check src tests
+pixi run -e dev typecheck      # mypy
+pixi run -e dev check          # all of the above
+pixi run -e dev format         # apply ruff formatting
 ```
 
 ### Citation

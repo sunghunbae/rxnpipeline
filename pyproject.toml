@@ -39,7 +39,7 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/sunghunbae/smartreact"
+Repository = "https://github.com/sunghunbae/rxnpipeline"
 smartreact = "https://github.com/MolecularAI/smartreact"
 
 [tool.hatch.version]
@@ -76,3 +76,37 @@ files = ["src/rxnpipeline"]
 module = ["rdkit", "rdkit.*", "tqdm", "tqdm.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
+
+# pixi (https://pixi.sh): Python, RDKit and tqdm come from conda-forge; pixi installs
+# smartreact from the git pin in [project].dependencies and rxnpipeline in editable mode.
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
+
+[tool.pixi.dependencies]
+# <3.15: classifiers stop at 3.14, and without the cap pixi picks 3.15 on Linux/Windows.
+python = ">=3.10,<3.15"
+rdkit = ">=2023.09"
+tqdm = ">=4.62"
+
+[tool.pixi.pypi-dependencies]
+rxnpipeline = { path = ".", editable = true }
+
+# The "dev" feature takes pytest, ruff and mypy from [project.optional-dependencies].dev
+# (PyPI). Listing them as conda deps too made pixi install ruff twice on some platforms.
+[tool.pixi.feature.notebook.dependencies]
+jupyter = "*"
+ipywidgets = "*"
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+notebook = { features = ["dev", "notebook"], solve-group = "default" }
+
+[tool.pixi.feature.dev.tasks]
+test = "pytest"
+lint = "ruff check src tests"
+format = "ruff format src tests"
+format-check = "ruff format --check src tests"
+typecheck = "mypy"
+check = { depends-on = ["lint", "format-check", "typecheck", "test"] }

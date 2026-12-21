@@ -14,8 +14,8 @@ index and are tried on every pair in both reactant orders.  Results are
 With ``parallel=True`` the pairs are processed in a process pool.  Workers
 receive only the ``{name: smarts}`` mapping and compile the reactions
 themselves.  Under the ``spawn`` and ``forkserver`` start methods (the default
-on macOS, Windows and Python >= 3.14) the calling script must protect its
-entry point with ``if __name__ == "__main__":``.
+on macOS, Windows and, from Python 3.14, Linux) the calling script must protect
+its entry point with ``if __name__ == "__main__":``.
 """
 
 from __future__ import annotations

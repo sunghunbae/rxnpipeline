@@ -181,7 +181,7 @@ class ProductRecord:
     reactant_b, reactant_b_name : str
         SMILES and name of the reactant from the partner library.
     reaction_name : str
-        Name of the reaction template that produced the product.
+        Name of the bundled or custom reaction that produced the product.
     product : str
         Product SMILES as returned by the enumerator.
     deprotected : str
@@ -258,8 +258,8 @@ class BBLibrary(Mapping[str, str]):
     Parameters
     ----------
     sdf_path : str or Path
-        SDF file to read.  Molecules that RDKit cannot parse are skipped and
-        counted in a warning.
+        SDF file to read.  Molecules that RDKit cannot parse are skipped,
+        each with a warning, and counted in the INFO summary.
     name_property : str, default ``"_Name"``
         SDF property holding the building-block name.  ``"_Name"`` reads the
         title line of each SDF record.
@@ -312,7 +312,7 @@ class BBLibrary(Mapping[str, str]):
 
         Blank lines and lines starting with ``#`` are skipped.  Molecules
         that RDKit cannot parse, and lines without a SMILES column, are
-        skipped and counted in a warning.  Files written by
+        skipped, each with a warning, and counted in the INFO summary.  Files written by
         :meth:`ReactionPipeline.write_smi` can be read back with the same
         ``delimiter`` and ``header`` settings.
 
@@ -907,8 +907,8 @@ class ReactionPipeline:
             Unknown names raise ``ValueError`` (see
             :func:`~rxnpipeline.available_reactions`).
         n_cores : int
-            Worker processes for key generation and enumeration; ``-1`` uses
-            all CPUs.  Default 1 (no process pool).
+            Worker processes for key generation and enumeration; ``0`` or
+            ``-1`` uses all CPUs.  Default 1 (no process pool).
         parallel : bool, optional
             Use the process pool for enumeration.  Default: ``n_cores != 1``.
         chunk_size : int
