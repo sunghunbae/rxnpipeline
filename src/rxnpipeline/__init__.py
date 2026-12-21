@@ -5,10 +5,10 @@
 # See NOTICE.
 """rxnpipeline: multi-step reaction pipelines, custom reactions and deprotection on smartreact."""
 
+from .buildingblock import BBLibrary
 from .catalog import available_reactions, print_reactions
 from .custom import CustomReactionEnumerator
 from .deprotection import N_ACYL_RULES, PMP_RULES, deprotect_smiles, get_deprotections
-from .buildingblock import BBLibrary
 from .pipeline import (
     CSV_COLUMNS,
     PROPERTY_COLUMNS,

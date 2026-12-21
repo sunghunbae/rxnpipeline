@@ -1,0 +1,486 @@
+"""Tests for rxnpipeline.buildingblock: parallel SDF reading, parallel clean, save/load."""
+
+import gzip
+import logging
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+import rdkit
+from rdkit import Chem
+
+import rxnpipeline.buildingblock as bb
+from rxnpipeline import BBLibrary
+
+BAD_RECORD = "garbage\n  junk\n\nM  END\n$$$$\n"
+
+
+def record(smi: str, name: str, props: dict[str, str] | None = None) -> str:
+    mol = Chem.MolFromSmiles(smi)
+    mol.SetProp("_Name", name)
+    block = Chem.MolToMolBlock(mol)
+    block += "".join(f">  <{k}>\n{v}\n\n" for k, v in (props or {}).items())
+    return block + "$$$$\n"
+
+
+def old_reader(path: Path, prop: str = "_Name", prefix: str = "mol") -> dict[str, str]:
+    """Reference: the previous serial implementation (RDKit SDMolSupplier over the file)."""
+    library: dict[str, str] = {}
+    auto = 0
+    for mol in Chem.SDMolSupplier(str(path), sanitize=True, removeHs=True):
+        if mol is None:
+            continue
+        smi = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+        name = (mol.GetProp(prop) if mol.HasProp(prop) else "").strip()
+        if not name:
+            auto += 1
+            name = f"{prefix}_{auto}"
+        library.setdefault(smi, name)
+    return library
+
+
+GOOD = [
+    record("CCN", "ethyl", {"ID": "A1"}),
+    record("c1ccccc1N", "", {"ID": "A2"}),
+    record("NCC", "dup", {"ID": "A3"}),
+    record("[NH3+]CC.[Cl-]", "salt", {"ID": " A4 "}),
+    record("OC(=O)c1ccccc1", "acid"),
+]
+
+SDF_CASES = {
+    "basic": "".join(GOOD),
+    "bad_record": GOOD[0] + BAD_RECORD + "".join(GOOD[1:]),
+    "no_final_terminator": "".join(GOOD)[: -len("$$$$\n")],
+    "trailing_blank_lines": "".join(GOOD) + "\n\n",
+    "crlf": "".join(GOOD).replace("\n", "\r\n"),
+}
+
+
+# --------------------------------------------------------------------------- #
+# SDF reading
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("case", sorted(SDF_CASES))
+@pytest.mark.parametrize("prop", ["_Name", "ID"])
+@pytest.mark.parametrize("n_cores", [1, 2])
+def test_sdf_matches_previous_reader(tmp_path, monkeypatch, case, prop, n_cores):
+    path = tmp_path / f"{case}.sdf"
+    path.write_bytes(SDF_CASES[case].encode())
+    monkeypatch.setattr(bb, "CHUNK_SIZE", 2)  # several chunks even for 5 records
+    lib = BBLibrary(path, prop, n_cores=n_cores, progress=False)
+    assert list(lib.items()) == list(old_reader(path, prop).items())
+
+
+def test_sdf_parallel_equals_serial_on_many_chunks(tmp_path, monkeypatch):
+    smiles = [f"{'C' * k}N" for k in range(1, 60)] + [f"O{'C' * k}c1ccccc1" for k in range(40)]
+    path = tmp_path / "many.sdf"
+    path.write_text("".join(record(s, f"bb{i}") for i, s in enumerate(smiles)) + BAD_RECORD)
+    monkeypatch.setattr(bb, "CHUNK_SIZE", 7)
+    serial = BBLibrary(path, n_cores=1, progress=False)
+    for n in (2, 3, 0):
+        assert list(BBLibrary(path, n_cores=n, progress=False).items()) == list(serial.items())
+    assert len(serial) == len(smiles)
+
+
+def test_sdf_failed_records_are_reported(tmp_path, caplog):
+    path = tmp_path / "bad.sdf"
+    path.write_text(GOOD[0] + BAD_RECORD)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
+        lib = BBLibrary(path, progress=False)
+    assert len(lib) == 1
+    assert "Skipping record 1" in caplog.text
+    assert "(1 failed, 0 duplicates, 0 auto-named)" in caplog.text
+
+
+def test_sdf_empty_file_gives_empty_library(tmp_path):
+    path = tmp_path / "empty.sdf"
+    path.write_bytes(b"")
+    assert len(BBLibrary(path, progress=False)) == 0
+
+
+def test_sdf_non_utf8_name_is_reported(tmp_path, caplog):
+    path = tmp_path / "latin1.sdf"
+    path.write_bytes(record("CCN", "caf\u00e9").encode("latin-1"))
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        lib = BBLibrary(path, progress=False)
+    assert lib.get_names() == ["caf\ufffd"]
+    assert "not valid UTF-8" in caplog.text
+
+
+def test_progress_bar_shown_only_when_requested(tmp_path, capsys):
+    path = tmp_path / "bb.sdf"
+    path.write_text("".join(GOOD))
+    lib = BBLibrary(path, progress=False)
+    lib.clean(progress=False)
+    assert capsys.readouterr().err == ""
+    lib = BBLibrary(path, progress=True)
+    lib.clean("amines", progress=True)
+    err = capsys.readouterr().err
+    assert "Reading bb.sdf" in err and "5/5" in err
+    assert "Cleaning amines" in err
+
+
+# --------------------------------------------------------------------------- #
+# clean
+# --------------------------------------------------------------------------- #
+def test_clean_parallel_equals_serial_and_keeps_input(monkeypatch):
+    lib = BBLibrary.from_dict(
+        {
+            "CCN.Cl": "salt",
+            "CCN": "free",
+            "C[NH3+]": "cation",
+            "not_a_smiles": "bad",
+            **{f"{'C' * k}O": f"alc{k}" for k in range(1, 30)},
+        }
+    )
+    before = list(lib.items())
+    monkeypatch.setattr(bb, "CHUNK_SIZE", 4)
+    serial = lib.clean("t", progress=False)
+    parallel = lib.clean("t", n_cores=2, progress=False)
+    assert list(parallel.items()) == list(serial.items())
+    assert serial["CCN"] == "salt"  # first name kept on merge
+    assert "not_a_smiles" not in serial.get_names()
+    assert list(lib.items()) == before
+
+
+# --------------------------------------------------------------------------- #
+# save / load
+# --------------------------------------------------------------------------- #
+LIB = {"CCN": "ethyl amine", "Nc1ccccc1": "aniline", "C#N": "#hcn", "O=C(O)c1ccccc1": ""}
+
+
+@pytest.mark.parametrize("suffix", [".smi", ".smi.gz", ".tsv"])
+def test_save_load_round_trip_is_exact(tmp_path, suffix):
+    lib = BBLibrary.from_dict(LIB)
+    out = tmp_path / "sub" / f"lib{suffix}"
+    assert lib.save(out) is lib
+    back = BBLibrary.load(out)
+    assert isinstance(back, BBLibrary)
+    assert list(back.items()) == list(LIB.items())  # same order, names verbatim
+
+
+def test_saved_file_layout_and_readers(tmp_path):
+    out = tmp_path / "lib.smi"
+    BBLibrary.from_dict(LIB).save(out)
+    lines = out.read_text(encoding="utf-8").split("\n")
+    assert lines[0] == f"# rxnpipeline-bblibrary v1 rdkit={rdkit.__version__} n=4"
+    assert lines[1] == "smiles\tname\tlabel"
+    assert lines[2] == "CCN\tethyl amine\tlibrary"
+    named = {k: v for k, v in LIB.items() if v}
+    from_smi = BBLibrary.from_smiles(out, delimiter="\t", header=True)
+    assert {k: v for k, v in from_smi.items() if k in named} == named
+
+
+def test_gzip_output_is_reproducible_and_compressed(tmp_path):
+    lib = BBLibrary.from_dict({f"{'C' * k}N": f"amine_{k}" for k in range(1, 200)})
+    a, b = tmp_path / "a" / "lib.smi.gz", tmp_path / "b" / "lib.smi.gz"
+    lib.save(a)
+    lib.save(b)
+    assert a.read_bytes() == b.read_bytes()
+    assert a.read_bytes()[4:8] == b"\0\0\0\0"  # gzip header mtime fixed at 0
+    lib.save(tmp_path / "lib.smi")
+    assert a.stat().st_size < (tmp_path / "lib.smi").stat().st_size / 3
+    assert gzip.decompress(a.read_bytes()) == (tmp_path / "lib.smi").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "library",
+    [
+        ({"CCN": "a\tb"}, "library"),
+        ({"CCN": "line\nbreak"}, "library"),
+        ({"CCN": "cr\r"}, "library"),
+        ({"": "empty"}, "library"),
+        ({"CCN": "a"}, "tab\tlabel"),
+    ],
+)
+def test_save_rejects_unstorable_entries_and_writes_nothing(tmp_path, library):
+    out = tmp_path / "lib.smi"
+    with pytest.raises(ValueError, match="cannot be saved"):
+        BBLibrary.from_dict(*library).save(out)
+    assert not out.exists()
+
+
+def test_save_relative_path_warns(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline._utils"):
+        BBLibrary.from_dict({"CCN": "a"}).save("rel.smi")
+    assert "Relative output path" in caplog.text
+    assert (tmp_path / "rel.smi").is_file()
+
+
+COLS = "smiles\tname\tlabel"
+
+
+def write_lines(path: Path, *lines: str) -> Path:
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def test_load_errors(tmp_path):
+    tag = f"# rxnpipeline-bblibrary v1 rdkit={rdkit.__version__}"
+    with pytest.raises(FileNotFoundError):
+        BBLibrary.load(tmp_path / "missing.smi")
+    with pytest.raises(ValueError, match="not written by BBLibrary.save"):
+        BBLibrary.load(write_lines(tmp_path / "plain.smi", "CCN a"))
+    with pytest.raises(ValueError, match="column header"):
+        BBLibrary.load(write_lines(tmp_path / "nohdr.smi", f"{tag} n=1", "CCN\ta"))
+    with pytest.raises(ValueError, match="line 3"):
+        BBLibrary.load(write_lines(tmp_path / "cols.smi", f"{tag} n=1", COLS, "CCN\ta"))
+    with pytest.raises(ValueError, match="line 3"):
+        BBLibrary.load(write_lines(tmp_path / "nolab.smi", f"{tag} n=1", COLS, "CCN\ta\t"))
+    with pytest.raises(ValueError, match="duplicate SMILES"):
+        BBLibrary.load(
+            write_lines(tmp_path / "dup.smi", f"{tag} n=2", COLS, "CCN\ta\tx", "CCN\tb\tx")
+        )
+    with pytest.raises(ValueError, match="truncated"):
+        BBLibrary.load(write_lines(tmp_path / "trunc.smi", f"{tag} n=3", COLS, "CCN\ta\tx"))
+
+
+def test_load_truncated_gzip_raises(tmp_path):
+    out = tmp_path / "lib.smi.gz"
+    BBLibrary.from_dict({f"{'C' * k}N": f"a{k}" for k in range(1, 300)}).save(out)
+    data = out.read_bytes()
+    out.write_bytes(data[: len(data) // 2])
+    with pytest.raises((EOFError, ValueError)):
+        BBLibrary.load(out)
+
+
+def test_load_other_rdkit_version_warns_and_validate_recanonicalizes(tmp_path, caplog):
+    path = write_lines(
+        tmp_path / "old.smi",
+        "# rxnpipeline-bblibrary v1 rdkit=2000.01.1 n=4",
+        COLS,
+        "NCC\tnon-canonical\tA",
+        "CCN\tsame molecule\tB",
+        "not_a_smiles\tbad\tB",
+        "c1ccccc1N\t aniline \tB",
+    )
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        raw = BBLibrary.load(path)
+    assert "saved with RDKit 2000.01.1" in caplog.text
+    assert list(raw) == ["NCC", "CCN", "not_a_smiles", "c1ccccc1N"]  # as saved
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        valid = BBLibrary.load(path, validate=True)
+    assert valid.get_library() == {"CCN": "non-canonical", "Nc1ccccc1": "aniline"}
+    assert valid.get_labels() == ["A", "B"]  # labels survive re-canonicalization
+    assert "line 5" in caplog.text  # dropped molecule is reported
+
+
+def test_full_round_trip_from_sdf(tmp_path):
+    sdf = tmp_path / "bb.sdf"
+    sdf.write_text("".join(GOOD))
+    lib = BBLibrary(sdf, "ID", progress=False).clean("bb", progress=False)
+    lib.save(tmp_path / "bb.smi.gz")
+    back = BBLibrary.load(tmp_path / "bb.smi.gz")
+    assert list(back.items()) == list(lib.items())
+    assert back.get_labels() == lib.get_labels() == ["bb"] * len(lib)
+
+
+# --------------------------------------------------------------------------- #
+# several SDF files, labels, combine
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def two_sdfs(tmp_path) -> tuple[Path, Path]:
+    a, b = tmp_path / "amines_A.sdf", tmp_path / "amines_B.sdf"
+    a.write_text(GOOD[0] + record("c1ccccc1N", "") + BAD_RECORD)  # CCN, aniline (auto)
+    b.write_text(record("NCC", "dupB") + record("C1CCNCC1", "") + record("CCN.Cl", "saltB"))
+    return a, b
+
+
+def old_combined(paths: list[Path]) -> dict[str, str]:
+    """Reference: the old reader on the concatenation of the files."""
+    cat = paths[0].parent / "concatenated.sdf"
+    cat.write_text("".join(p.read_text() for p in paths))
+    return old_reader(cat)
+
+
+@pytest.mark.parametrize("n_cores", [1, 2])
+def test_several_files_equal_concatenated_file(two_sdfs, monkeypatch, n_cores):
+    monkeypatch.setattr(bb, "CHUNK_SIZE", 1)
+    lib = BBLibrary(list(two_sdfs), n_cores=n_cores, progress=False)
+    assert list(lib.items()) == list(old_combined(list(two_sdfs)).items())
+    assert lib["CCN"] == "ethyl"  # duplicate in the second file keeps the first name
+    assert lib.get_names()[1:3] == ["mol_1", "mol_2"]  # one counter over all files
+    assert lib.get_labels() == ["amines_A", "amines_A", "amines_B", "amines_B"]
+    assert lib.labels == ["amines_A", "amines_B"]
+    assert lib.label_counts() == {"amines_A": 2, "amines_B": 2}
+
+
+def test_labels_from_mapping_and_shared_label(two_sdfs):
+    a, b = two_sdfs
+    lib = BBLibrary({"vendor1": a, "vendor2": b}, progress=False)
+    assert lib.labels == ["vendor1", "vendor2"]
+    shared = BBLibrary([a, b], label="amines", progress=False)
+    assert shared.labels == ["amines"] and list(shared.items()) == list(lib.items())
+    assert BBLibrary(a, progress=False).labels == ["amines_A"]
+    assert BBLibrary(a, label="x", progress=False).labels == ["x"]
+    with pytest.raises(ValueError, match="mapping"):
+        BBLibrary({"v": a}, label="x")
+    with pytest.raises(ValueError, match="No SDF"):
+        BBLibrary([])
+    with pytest.raises(ValueError, match="non-empty"):
+        BBLibrary({"": a})
+    with pytest.raises(FileNotFoundError):
+        BBLibrary([a, a.parent / "missing.sdf"])
+
+
+def test_several_files_log_one_summary_per_file(two_sdfs, caplog):
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
+        BBLibrary(list(two_sdfs), progress=False)
+    assert "Loaded 2 molecules" in caplog.text
+    assert "'amines_A' (1 failed, 0 duplicates" in caplog.text
+    assert "'amines_B' (0 failed, 1 duplicates, 1 auto-named)" in caplog.text
+    assert "Combined 2 sources: 4 molecules" in caplog.text
+
+
+def test_progress_bar_for_several_files(two_sdfs, capsys):
+    BBLibrary(list(two_sdfs), progress=True)
+    err = capsys.readouterr().err
+    assert "Reading 2 files" in err and "6/6" in err
+
+
+def test_clean_individual_labels(two_sdfs, caplog):
+    lib = BBLibrary(list(two_sdfs), progress=False)
+    before = (list(lib.items()), lib.get_labels())
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
+        cleaned = lib.clean(progress=False)
+    # CCN.Cl (amines_B) cleans to CCN, already kept from amines_A
+    expected = [("CCN", "ethyl"), ("Nc1ccccc1", "mol_1"), ("C1CCNCC1", "mol_2")]
+    assert list(cleaned.items()) == expected
+    assert cleaned.get_labels() == ["amines_A", "amines_A", "amines_B"]
+    assert "amines_A: 2 -> 2 unique after cleaning (0 failed, 0 merged)" in caplog.text
+    assert "amines_B: 2 -> 1 unique after cleaning (0 failed, 1 merged)" in caplog.text
+    assert "All labels: 4 -> 3 unique" in caplog.text
+    assert (list(lib.items()), lib.get_labels()) == before  # input unchanged
+
+
+def test_clean_shared_label(two_sdfs, caplog):
+    lib = BBLibrary(list(two_sdfs), progress=False)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
+        shared = lib.clean("amines", progress=False)
+    assert list(shared.items()) == list(lib.clean(progress=False).items())
+    assert shared.labels == ["amines"]
+    assert "amines: 4 -> 3 unique after cleaning (0 failed, 1 merged)" in caplog.text
+    assert "All labels" not in caplog.text
+    assert lib.labels == ["amines_A", "amines_B"]
+
+
+def test_clean_labels_parallel_equals_serial(two_sdfs, monkeypatch):
+    lib = BBLibrary(list(two_sdfs), progress=False)
+    monkeypatch.setattr(bb, "CHUNK_SIZE", 1)
+    serial = lib.clean(progress=False)
+    parallel = lib.clean(n_cores=2, progress=False)
+    assert list(parallel.items()) == list(serial.items())
+    assert parallel.get_labels() == serial.get_labels()
+
+
+def test_combine_and_add(two_sdfs, caplog):
+    a, b = two_sdfs
+    lib_a = BBLibrary(a, progress=False)
+    lib_b = BBLibrary(b, "_Name", fallback_prefix="B", progress=False)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
+        both = lib_a + lib_b
+    assert isinstance(both, BBLibrary)
+    assert list(both.items()) == [
+        ("CCN", "ethyl"),
+        ("Nc1ccccc1", "mol_1"),
+        ("C1CCNCC1", "B_1"),
+        ("CCN.Cl", "saltB"),
+    ]
+    assert both.get_labels() == ["amines_A", "amines_A", "amines_B", "amines_B"]
+    assert "Combined 2 libraries: 4 molecules (1 duplicates, first kept)" in caplog.text
+    assert list(BBLibrary.combine(lib_a, lib_b).items()) == list(both.items())
+    plain = lib_a + {"CCO": "ethanol"}
+    assert plain.get_labels()[-1] == "library"
+    assert len(lib_a) == 2 and lib_a.labels == ["amines_A"]  # inputs unchanged
+
+
+def test_combine_warns_about_shared_names(two_sdfs, caplog):
+    a, b = two_sdfs
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        BBLibrary(a, progress=False) + BBLibrary(b, progress=False)  # both have mol_1
+    assert "1 molecules share a name" in caplog.text
+
+
+def test_subset(two_sdfs):
+    lib = BBLibrary(list(two_sdfs), progress=False)
+    sub = lib.subset("amines_B")
+    assert list(sub.items()) == [("C1CCNCC1", "mol_2"), ("CCN.Cl", "saltB")]
+    assert sub.labels == ["amines_B"]
+    assert list(lib.subset("amines_B", "amines_A").items()) == list(lib.items())
+    with pytest.raises(ValueError, match="Unknown labels"):
+        lib.subset("nope")
+    with pytest.raises(ValueError):
+        lib.subset()
+
+
+def test_labels_round_trip_and_repr(two_sdfs, tmp_path):
+    lib = BBLibrary(list(two_sdfs), progress=False).clean(progress=False)
+    lib.save(tmp_path / "out.smi.gz")
+    back = BBLibrary.load(tmp_path / "out.smi.gz")
+    assert list(back.items()) == list(lib.items()) and back.get_labels() == lib.get_labels()
+    assert repr(back) == "BBLibrary(n=3, labels=['amines_A', 'amines_B'])"
+
+
+def test_from_smiles_and_from_dict_labels(tmp_path):
+    smi = tmp_path / "acids.v2.smi"
+    smi.write_text("OC(=O)C a\n", encoding="utf-8")
+    assert BBLibrary.from_smiles(smi).labels == ["acids.v2"]
+    gz = tmp_path / "amines.smi.gz"
+    gz.write_bytes(gzip.compress(b"CCN a\n"))
+    assert BBLibrary.from_smiles(gz).labels == ["amines"]
+    assert BBLibrary.from_smiles(smi, label="x").labels == ["x"]
+    assert BBLibrary.from_dict({"CCN": "a"}).labels == ["library"]
+    assert BBLibrary.from_dict({"CCN": "a"}, "amines").labels == ["amines"]
+    with pytest.raises(ValueError):
+        BBLibrary.from_dict({"CCN": "a"}, "")
+
+
+# --------------------------------------------------------------------------- #
+# spawn safety
+# --------------------------------------------------------------------------- #
+SCRIPT = """
+import multiprocessing
+from rxnpipeline import BBLibrary
+import rxnpipeline.buildingblock as bb
+
+def main():
+    multiprocessing.set_start_method({method!r}, force=True)
+    bb.CHUNK_SIZE = 2
+    serial = BBLibrary({sdf!r}, progress=False)
+    parallel = BBLibrary({sdf!r}, n_cores=2, progress=False)
+    assert list(parallel.items()) == list(serial.items()), (serial, parallel)
+    cleaned = serial.clean(progress=False)
+    assert list(serial.clean(n_cores=2, progress=False).items()) == list(cleaned.items())
+    print("OK", len(serial), len(cleaned))
+
+{entry}
+"""
+
+
+def run_script(tmp_path: Path, method: str, guarded: bool) -> subprocess.CompletedProcess:
+    sdf = tmp_path / "bb.sdf"
+    sdf.write_text("".join(GOOD))
+    entry = 'if __name__ == "__main__":\n    main()' if guarded else "main()"
+    script = tmp_path / "script.py"
+    script.write_text(textwrap.dedent(SCRIPT.format(method=method, sdf=str(sdf), entry=entry)))
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    return subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=120, env=env
+    )
+
+
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_guarded_script_runs_under_spawn_and_forkserver(tmp_path, method):
+    result = run_script(tmp_path, method, guarded=True)
+    assert result.returncode == 0, result.stderr
+    assert "OK 4 3" in result.stdout  # 5 records, 1 duplicate; the salt cleans to ethylamine
+
+
+def test_unguarded_spawn_script_fails_with_guard_hint(tmp_path):
+    result = run_script(tmp_path, "spawn", guarded=False)
+    assert result.returncode != 0
+    assert 'if __name__ == "__main__":' in result.stderr

@@ -137,7 +137,7 @@ def test_bblibrary_from_smiles_whitespace(tmp_path):
 def test_bblibrary_from_smiles_logs_failures(tmp_path, caplog):
     smi = tmp_path / "bb.smi"
     smi.write_text("CCN a\nnot_a_smiles bad\n", encoding="utf-8")
-    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
         BBLibrary.from_smiles(smi)
     assert "line 2" in caplog.text
 

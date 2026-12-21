@@ -4,21 +4,22 @@
 [smartreact](https://github.com/MolecularAI/smartreact). It uses smartreact's
 public API, without changing it, to add:
 
-* **Multi-step pipelines**: `BBLibrary` and `ReactionPipeline` chain reaction,
-  deprotection and filter steps on named building-block libraries, keep the
-  provenance of every product, and write CSV, SDF or SMILES files.
+* **Reaction catalogue**: `available_reactions()` and `print_reactions()` list
+  the reactions bundled with smartreact.
+* **Reaction lookup**: `find_reactions(a, b, product)` tells which reactions
+  turn an example pair into a given product.
 * **Custom reactions**: `Reaction(name, smarts)` and
   `CustomReactionEnumerator` run your own two-component reaction SMARTS,
   alone or together with the bundled reactions.
-* **Reaction lookup**: `find_reactions(a, b, product)` tells which reactions
-  turn an example pair into a given product.
 * **Post-enumeration deprotection**: `deprotect_smiles()` and
   `get_deprotections()` remove common protecting groups from products.
-* **Reaction catalogue**: `available_reactions()` and `print_reactions()` list
-  the reactions bundled with smartreact.
+* **Multi-step pipelines**: `BBLibrary` and `ReactionPipeline` chain reaction,
+  deprotection and filter steps on labelled building-block libraries, keep the
+  provenance of every product, and write CSV, SDF or SMILES files.
 
 This repository holds only rxnpipeline. smartreact is not included or
-modified; it is installed as a dependency from upstream commit `a87275a`.
+modified; it is installed as a dependency from upstream commit `a87275a`
+(see [Dependency on smartreact](#dependency-on-smartreact)).
 
 ### Installation
 
@@ -72,14 +73,69 @@ The settings are in the `[tool.pixi]` tables of `pyproject.toml`.
 All environments share one solve group, so they get the same versions of the
 shared packages.
 
-### Multi-step pipelines
+### Dependency on smartreact
 
-* `BBLibrary` reads a `{canonical_smiles: name}` library from an SDF file
-  (names from any SDF property) or, with `BBLibrary.from_smiles()`, from a
-  `.smi` file. `.clean()` returns a cleaned copy.
-* `ReactionPipeline` runs the steps. Each step returns a **new** pipeline, so
-  intermediate results can be reused and inputs are never modified. The
-  products of one `react()` step are the first reactants of the next.
+rxnpipeline is an add-on, not a fork. It depends on
+[smartreact](https://github.com/MolecularAI/smartreact) (Fabian Krüger and
+Thierry Kogej) and calls only its public API:
+
+| smartreact API | Used for |
+| --- | --- |
+| `ReactionEnumerator`, `ReactionResult` | Bundled reactions in `ReactionPipeline.react()` and the result type of `CustomReactionEnumerator` |
+| `load_templates`, `load_rules` | The reaction catalogue (`available_reactions()`, `print_reactions()`) |
+| `KeyGenerator`, `preprocess_smiles` | smartreact's functional-group keys of the library molecules, computed once and reused across `react()` steps |
+| `smartreact.cleaning.clean_smiles` | `BBLibrary.clean()` |
+
+* **Version.** `pyproject.toml` pins smartreact to upstream commit
+  [`a87275a`](https://github.com/MolecularAI/smartreact/commit/a87275ab83f7d0726d1c0756369ea99dcb84b71b),
+  installed from git. rxnpipeline needs `ReactionEnumerator(sort_reactants=...)`,
+  which smartreact 2.0.1 on PyPI does not have, so a plain
+  `pip install smartreact` is not enough.
+* **What stays upstream.** The bundled reaction templates, their SMARTS-RX
+  categories, reactant classification and the enumeration engine are
+  smartreact's; rxnpipeline neither copies nor patches them. Deprotection
+  uses RDKit's `rdDeprotect` plus rxnpipeline's own rules.
+* **What rxnpipeline adds.** Custom reactions, reaction lookup, deprotection,
+  building-block libraries and multi-step pipelines, all built on the API
+  above.
+* **Upstream fixes.** A fix for parallel runs under `spawn`/`forkserver` is
+  offered to smartreact as a patch in `patches/` (see
+  [Parallel runs](#parallel-runs-and-the-spawn-start-method)); rxnpipeline
+  does not apply it.
+* **Tests.** `tests/test_upstream_smartreact.py` checks the smartreact
+  behaviour rxnpipeline relies on, so a change of the pin that breaks it fails
+  the tests.
+* **Licence and citation.** Both packages are Apache-2.0; see
+  [License](#license) and [Citation](#citation).
+
+### Reaction catalogue
+
+```python
+from rxnpipeline import available_reactions, print_reactions
+
+available_reactions()          # sorted names, usable as reaction_list
+print_reactions()              # name, template count, reactant families
+print_reactions(detailed=True) # also the Level 3 SMARTS-RX categories
+```
+
+### Reaction lookup
+
+`find_reactions(a, b, product)` returns the names of the reactions that make
+`product` from `a` and `b` (in either order); an empty list means none does.
+Its `reaction_list` argument works as in `react()` and may include
+[custom reactions](#custom-reactions):
+
+```python
+from rxnpipeline import Reaction, find_reactions
+
+n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+
+find_reactions("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1")           # ['amide_coupling']
+find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1")                  # []
+find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", ["all", n_alk])  # ['n_alkylation']
+```
+
+### Custom reactions
 
 ```python
 import logging
@@ -132,8 +188,6 @@ chain. Use absolute output paths; relative ones log a warning. Bundled
 reactions run in smartreact's `ReactionEnumerator`; see the
 [reaction_pipeline](notebooks/reaction_pipeline.ipynb) notebook for a
 runnable walkthrough.
-
-### Custom reactions
 
 Custom reactions go into `reaction_list` as `Reaction(name, smarts)` objects.
 Whatever `reaction_list` holds is exactly what runs:
@@ -195,21 +249,7 @@ Starter recipes for reactions not in the bundled set:
 | sulfonate_ester | `[O;H1:1].[S:2](=[O:3])(=[O:4])Cl>>[O:1][S:2](=[O:3])=[O:4]` | Alcohol + sulfonyl chloride → sulfonate |
 | sufex_sulfonamide | `[NX3;H1,H2:1].[S:2](=[O:3])(=[O:4])F>>[N:1][S:2](=[O:3])=[O:4]` | Amine + sulfonyl fluoride (SuFEx) |
 
-### Finding the reaction for an example
-
-`find_reactions(a, b, product)` returns the names of the reactions that make
-`product` from `a` and `b` (in either order); an empty list means none does.
-Its `reaction_list` argument works as in `react()`:
-
-```python
-from rxnpipeline import find_reactions
-
-find_reactions("OC(=O)c1cccnc1", "NCC", "CCNC(=O)c1cccnc1")           # ['amide_coupling']
-find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1")                  # []
-find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", ["all", n_alk])  # ['n_alkylation']
-```
-
-### Post-enumeration deprotection
+### Deprotection
 
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
 that survive reaction conditions: enumerate with the protected building
@@ -248,15 +288,130 @@ for d in get_deprotections():
 | Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
 | Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
 
-### Bundled reactions
+### Multi-step pipelines
+
+* `BBLibrary` is a `{canonical_smiles: name}` library in which every molecule
+  also has a **label** naming its source. It reads one or more SDF files
+  (names from any SDF property), a `.smi` file with `BBLibrary.from_smiles()`,
+  or a dict with `BBLibrary.from_dict()`. Libraries join with
+  `BBLibrary.combine(a, b, ...)` or `a + b`; `.subset(*labels)`, `.labels`,
+  `.get_labels()` and `.label_counts()` work with the labels.
+* `.clean()` cleans all molecules together and returns a new library. Each
+  molecule keeps its own label and the log has one summary per label;
+  `.clean("amines")` puts them all under one shared label instead. When
+  molecules from different files clean to the same structure, the first name
+  and label are kept.
+* Reading SDF files and `.clean()` take `n_cores` (`0` or `-1` = all CPUs)
+  and show a progress bar unless `progress=False`; the result does not depend
+  on `n_cores`.
+* `.save(path)` writes a processed library, labels included, and
+  `BBLibrary.load(path)` reads it back unchanged, so large SDF files only have
+  to be read and cleaned once.
+* `ReactionPipeline` runs the steps. Each step returns a **new** pipeline, so
+  intermediate results can be reused and inputs are never modified. The
+  products of one `react()` step are the first reactants of the next.
+
+Reading several SDF files, cleaning them together and saving the result once:
 
 ```python
-from rxnpipeline import available_reactions, print_reactions
+from rxnpipeline import BBLibrary
 
-available_reactions()          # sorted names, usable as reaction_list
-print_reactions()              # name, template count, reactant families
-print_reactions(detailed=True) # also the Level 3 SMARTS-RX categories
+if __name__ == "__main__":  # required in scripts when n_cores > 1
+    # one label per file: the file name ("amines_A", "amines_B") ...
+    amines = BBLibrary(["/data/bb/amines_A.sdf", "/data/bb/amines_B.sdf"],
+                       name_property="ID", n_cores=8)
+    # ... or chosen ones: BBLibrary({"enamine": path_a, "mcule": path_b}, ...)
+    # ... or one shared label: BBLibrary([path_a, path_b], label="amines", ...)
+    amines = amines.clean(n_cores=8)         # per-label summaries, labels kept
+    # amines.clean("amines", n_cores=8)      # all under the shared label "amines"
+    amines.save("/data/bb/amines_clean.smi.gz")
+
+    # files whose names are in different SDF properties: read, then combine
+    vendor_c = BBLibrary("/data/bb/amines_C.sdf", name_property="Catalog_ID")
+    amines = (amines + vendor_c).clean()
+
+# later, in another session
+amines = BBLibrary.load("/data/bb/amines_clean.smi.gz")
+amines.label_counts()           # {'amines_A': 2010, 'amines_B': 1044}
+from_a = amines.subset("amines_A")
 ```
+
+Generated names (`mol_1`, `mol_2`, ... for records without a name) are
+numbered across all files of one `BBLibrary(...)` call. `combine()` warns when
+two molecules end up with the same name; give the libraries different
+`fallback_prefix` values to avoid that.
+
+The saved file is tab-separated text, gzip-compressed when the path ends in
+`.gz` (about 10x smaller than plain text and far smaller than the SDF):
+
+```text
+# rxnpipeline-bblibrary v1 rdkit=2026.09.3 n=3054
+smiles	name	label
+Nc1ccccc1N	Z0000000	amines_A
+```
+
+It can be read without rxnpipeline, e.g. with
+`pandas.read_csv(path, sep="\t", skiprows=1)` (not `comment="#"`: `#` is a
+triple bond in SMILES) or
+`BBLibrary.from_smiles(path, delimiter="\t", header=True)`. `load()` checks
+the header and the molecule count (a truncated file raises `ValueError`) and
+warns when the file was written with another RDKit version; then
+`load(path, validate=True)` re-canonicalizes every SMILES. `save()` refuses
+names and labels containing tabs or line breaks.
+
+A full pipeline:
+
+```python
+import logging
+
+from rdkit import Chem
+from rxnpipeline import BBLibrary, ReactionPipeline
+
+logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
+
+if __name__ == "__main__":  # required in scripts when n_cores > 1
+    acids = BBLibrary("/data/bb/acids.sdf", name_property="ID").clean("acids")
+    amines = BBLibrary.from_smiles("/data/bb/amines.smi").clean("amines")
+
+    result = (
+        ReactionPipeline(acids)
+        .react(amines, reaction_list=["amide_coupling"])  # acids x amines
+        .deprotect()   # e.g. Boc removed from the amide products
+        .unique()      # one record per deprotected structure
+        .react(amines, reaction_list=["snar_amine"], n_cores=8)
+        .deprotect()
+        .unique()
+        .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
+                name="heavy_atoms<=35")
+        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, ...
+        .write_sdf("/data/out/products.sdf")  # same columns as SD properties
+        .write_smi("/data/out/products.smi")
+    )
+    print(result)          # ReactionPipeline(n=..., records=..., steps=...)
+    print(result.history)  # ['react(amide_coupling)', 'deprotect', 'unique', ...]
+    library = result.to_dict()  # {smiles: name}
+```
+
+Product names join the reactant names, e.g. `FNic_BocPip_morpholine` for the
+product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
+
+| Method | What it does |
+| --- | --- |
+| `react(partner, reaction_list="all", *, n_cores=1, unique=True, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps one record per product unless `unique=False`; shows a progress bar (pairs done, rate, time left, products) unless `progress=False` |
+| `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
+| `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
+| `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
+| `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
+| `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
+| `write_sdf(path, *, properties=True)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
+| `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary.from_smiles()` |
+| `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
+
+The output methods return the same pipeline, so they can sit anywhere in the
+chain. Use absolute output paths; relative ones log a warning. Bundled
+reactions run in smartreact's `ReactionEnumerator`; see the
+[reaction_pipeline](notebooks/reaction_pipeline.ipynb) notebook for a
+runnable walkthrough.
 
 ### Parallel runs and the spawn start method
 

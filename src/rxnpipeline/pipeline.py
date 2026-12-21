@@ -79,13 +79,13 @@ from typing import Literal
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
 from smartreact import KeyGenerator, ReactionEnumerator, ReactionResult, preprocess_smiles
-from smartreact.cleaning import clean_smiles
 from tqdm.auto import tqdm
 
+from ._utils import _prepare_output
+from .buildingblock import BBLibrary
 from .catalog import available_reactions
 from .custom import CustomReactionEnumerator
 from .deprotection import deprotect_smiles, get_deprotections
-from .buildingblock import BBLibrary
 
 __all__ = [
     "CSV_COLUMNS",
@@ -151,22 +151,6 @@ def compute_properties(smiles: str) -> list[float | int | str]:
     except Exception as exc:  # RDKit descriptor errors are untyped; logged, never silent
         logger.warning("Property calculation failed for %s: %s", smiles, exc)
         return [""] * len(PROPERTY_COLUMNS)
-
-
-def _prepare_output(path: str | Path) -> Path:
-    """Resolve *path* to an absolute file path and create its parent folder.
-
-    A relative path is resolved against the current working directory and a
-    warning is logged, because that location is rarely the intended one.
-    """
-    p = Path(path).expanduser()
-    if not p.is_absolute():
-        logger.warning("Relative output path %r resolved against the working directory", str(path))
-    p = p.resolve()
-    if p.is_dir():
-        raise IsADirectoryError(f"Output path is a directory, expected a file: {p}")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
 
 
 @dataclass(frozen=True)
