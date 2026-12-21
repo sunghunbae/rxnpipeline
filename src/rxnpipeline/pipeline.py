@@ -982,7 +982,7 @@ class ReactionPipeline:
 
         The library holds the unique final structures (deprotected, if
         :meth:`deprotect` was run).  Read the file back with
-        :meth:`BBLibrary.from_smiles` (same ``delimiter`` and ``header``) or
+        :meth:`BBLibrary.append_smiles` (same ``delimiter`` and ``header``) or
         ``rdkit.Chem.SmilesMolSupplier(path, delimiter=delimiter, titleLine=header)``.
 
         Parameters

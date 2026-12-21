@@ -118,7 +118,7 @@ def test_bblibrary_clean_returns_new_library_and_keeps_original(tmp_path):
     assert lib.get_library() == before
 
 
-def test_bblibrary_from_smiles_whitespace(tmp_path):
+def test_bblibrary_append_smiles_whitespace(tmp_path):
     smi = tmp_path / "bb.smi"
     smi.write_text(
         "# comment\n"
@@ -129,53 +129,53 @@ def test_bblibrary_from_smiles_whitespace(tmp_path):
         "not_a_smiles bad\n",
         encoding="utf-8",
     )
-    lib = BBLibrary.from_smiles(smi)
+    lib = BBLibrary().append_smiles(smi)
     assert isinstance(lib, BBLibrary)
     assert lib.get_library() == {"CCN": "ethyl amine", "Nc1ccccc1": "mol_1"}
 
 
-def test_bblibrary_from_smiles_logs_failures(tmp_path, caplog):
+def test_bblibrary_append_smiles_logs_failures(tmp_path, caplog):
     smi = tmp_path / "bb.smi"
     smi.write_text("CCN a\nnot_a_smiles bad\n", encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
-        BBLibrary.from_smiles(smi)
+        BBLibrary().append_smiles(smi)
     assert "line 2" in caplog.text
 
 
-def test_bblibrary_from_smiles_delimiter_columns_header(tmp_path):
+def test_bblibrary_append_smiles_delimiter_columns_header(tmp_path):
     smi = tmp_path / "bb.csv"
     smi.write_text("id,smiles\nA1, NCC \nA2,c1ccccc1N\nA3,\n", encoding="utf-8")
-    lib = BBLibrary.from_smiles(smi, delimiter=",", smiles_column=1, name_column=0, header=True)
+    lib = BBLibrary().append_smiles(smi, delimiter=",", smiles_column=1, name_column=0, header=True)
     assert lib.get_library() == {"CCN": "A1", "Nc1ccccc1": "A2"}
 
 
-def test_bblibrary_from_smiles_no_name_column(tmp_path):
+def test_bblibrary_append_smiles_no_name_column(tmp_path):
     smi = tmp_path / "bb.smi"
     smi.write_text("CCN x\nCCO y\n", encoding="utf-8")
-    lib = BBLibrary.from_smiles(smi, name_column=None, fallback_prefix="bb")
+    lib = BBLibrary().append_smiles(smi, name_column=None, fallback_prefix="bb")
     assert lib.get_library() == {"CCN": "bb_1", "CCO": "bb_2"}
 
 
-def test_bblibrary_from_smiles_round_trips_write_smi(tmp_path):
+def test_bblibrary_append_smiles_round_trips_write_smi(tmp_path):
     p = ReactionPipeline({"OCC": "EtOH", "c1ccccc1N": "aniline"})
     for header in (False, True):
         out = tmp_path / f"lib_{header}.smi"
         p.write_smi(out, header=header)
-        assert BBLibrary.from_smiles(out, header=header).get_library() == p.to_dict()
+        assert BBLibrary().append_smiles(out, header=header).get_library() == p.to_dict()
     p.write_smi(tmp_path / "tab.smi", delimiter="\t")
-    assert BBLibrary.from_smiles(tmp_path / "tab.smi", delimiter="\t") == p.to_dict()
+    assert BBLibrary().append_smiles(tmp_path / "tab.smi", delimiter="\t") == p.to_dict()
 
 
-def test_bblibrary_from_smiles_errors(tmp_path):
+def test_bblibrary_append_smiles_errors(tmp_path):
     with pytest.raises(FileNotFoundError):
-        BBLibrary.from_smiles(tmp_path / "missing.smi")
+        BBLibrary().append_smiles(tmp_path / "missing.smi")
     (tmp_path / "x.smi").write_text("CCO a\n", encoding="utf-8")
     with pytest.raises(ValueError):
-        BBLibrary.from_smiles(tmp_path / "x.smi", smiles_column=1, name_column=1)
+        BBLibrary().append_smiles(tmp_path / "x.smi", smiles_column=1, name_column=1)
     with pytest.raises(ValueError):
-        BBLibrary.from_smiles(tmp_path / "x.smi", smiles_column=-1)
+        BBLibrary().append_smiles(tmp_path / "x.smi", smiles_column=-1)
     with pytest.raises(ValueError):
-        BBLibrary.from_smiles(tmp_path / "x.smi", delimiter="")
+        BBLibrary().append_smiles(tmp_path / "x.smi", delimiter="")
 
 
 def test_bblibrary_get_library_is_a_copy():

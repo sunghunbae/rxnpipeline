@@ -240,10 +240,9 @@ amines.labels    # ['amines_A', 'amines_B', 'amines_C']: one label per file, fro
   first name and label; later copies are counted as duplicates. A warning is
   logged when an appended file brings names another molecule already has.
 
-Shortcuts for a single source: `BBLibrary.from_smiles(path)` (same as
-`BBLibrary().append_smiles(path)`), `BBLibrary.from_dict({"NCC": "ethylamine"},
-label="in_house")` and `BBLibrary.load(path)`; all of them can be continued
-with `append_sdf()` / `append_smiles()`.
+Libraries can also start from a mapping, `BBLibrary.from_dict({"NCC":
+"ethylamine"}, label="in_house")`, or a saved library, `BBLibrary.load(path)`;
+both can be continued with `append_sdf()` / `append_smiles()`.
 
 #### Labels and combining libraries
 
@@ -331,7 +330,7 @@ Nc1ccccc1N	Z0000000	amines_A
 It can be read without rxnpipeline, e.g. with
 `pandas.read_csv(path, sep="\t", skiprows=1)` (not `comment="#"`: `#` is a
 triple bond in SMILES) or
-`BBLibrary.from_smiles(path, delimiter="\t", header=True)`. `load()` checks
+`BBLibrary().append_smiles(path, delimiter="\t", header=True)`. `load()` checks
 the header and the molecule count (a truncated file raises `ValueError`) and
 warns when the file was written with another RDKit version; then
 `load(path, validate=True)` re-canonicalizes every SMILES. `save()` refuses
@@ -406,7 +405,7 @@ logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
 
 if __name__ == "__main__":  # required in scripts when n_cores > 1
     acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").label("acids").clean()
-    amines = BBLibrary.from_smiles("/data/bb/amines.smi").label("amines").clean()
+    amines = BBLibrary().append_smiles("/data/bb/amines.smi").label("amines").clean()
 
     result = (
         ReactionPipeline(acids)
@@ -439,7 +438,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 | `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
 | `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
 | `write_sdf(path, *, properties=True)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
-| `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary.from_smiles()` |
+| `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 
 The output methods return the same pipeline, so they can sit anywhere in the

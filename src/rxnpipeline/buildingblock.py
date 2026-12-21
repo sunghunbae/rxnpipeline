@@ -252,9 +252,8 @@ class BBLibrary(Mapping[str, str]):
         )
 
     Every method returns a **new** library with the same settings; this
-    one is never modified.  :meth:`from_smiles`, :meth:`from_dict` and
-    :meth:`load` start from a single source, and :meth:`combine` (or
-    ``a + b``) joins libraries.
+    one is never modified.  :meth:`from_dict` and :meth:`load` start from a
+    single source, and :meth:`combine` (or ``a + b``) joins libraries.
 
     Every molecule carries a *label* naming its source (see
     :meth:`get_labels`, :attr:`labels` and :meth:`subset`); :meth:`label`
@@ -373,29 +372,6 @@ class BBLibrary(Mapping[str, str]):
             library, labels, entries, f"{path} (property={name_property!r})", fallback_prefix
         )
         return self._derive(library, labels)
-
-    @classmethod
-    def from_smiles(
-        cls,
-        smi_path: str | Path,
-        *,
-        delimiter: str | None = None,
-        smiles_column: int = 0,
-        name_column: int | None = 1,
-        header: bool = False,
-        fallback_prefix: str = "mol",
-        label: str | None = None,
-    ) -> BBLibrary:
-        """Read a SMILES file; shortcut for ``BBLibrary().append_smiles(...)``."""
-        return cls().append_smiles(
-            smi_path,
-            delimiter=delimiter,
-            smiles_column=smiles_column,
-            name_column=name_column,
-            header=header,
-            fallback_prefix=fallback_prefix,
-            label=label,
-        )
 
     def append_smiles(
         self,
@@ -666,7 +642,7 @@ class BBLibrary(Mapping[str, str]):
             NCc1ccccc1\tbenzylamine\tamines_B
 
         Molecules keep their order.  Besides :meth:`load`, the file can be
-        read by :meth:`from_smiles` (``delimiter="\\t", header=True``), RDKit
+        read by :meth:`append_smiles` (``delimiter="\\t", header=True``), RDKit
         ``SmilesMolSupplier`` or ``pandas.read_csv(path, sep="\\t",
         skiprows=1)``.  (Do not use ``comment="#"``: ``#`` is a triple bond
         in SMILES.)
@@ -750,7 +726,7 @@ class BBLibrary(Mapping[str, str]):
             if not tag.startswith(_FORMAT_TAG):
                 raise ValueError(
                     f"{p} was not written by BBLibrary.save (first line {tag[:60]!r}); "
-                    "use BBLibrary.from_smiles for other SMILES files"
+                    "use BBLibrary().append_smiles(path) for other SMILES files"
                 )
             meta = dict(f.split("=", 1) for f in tag[len(_FORMAT_TAG) :].split() if "=" in f)
             if fh.readline().rstrip("\n") != _COLUMNS:

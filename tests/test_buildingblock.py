@@ -171,7 +171,7 @@ def test_saved_file_layout_and_readers(tmp_path):
     assert lines[1] == "smiles\tname\tlabel"
     assert lines[2] == "CCN\tethyl amine\tlibrary"
     named = {k: v for k, v in LIB.items() if v}
-    from_smi = BBLibrary.from_smiles(out, delimiter="\t", header=True)
+    from_smi = BBLibrary().append_smiles(out, delimiter="\t", header=True)
     assert {k: v for k, v in from_smi.items() if k in named} == named
 
 
@@ -360,8 +360,10 @@ def test_append_sdf_and_smiles_fluent_chain(two_sdfs, tmp_path):
         ("CCC(=O)O", "mol_2"),  # mol_1 is taken by the SDF file
     ]
     assert lib.get_labels() == ["amines_A", "amines_A", "acids", "acids"]
-    from_smiles = BBLibrary.from_smiles(smi)
-    assert list(from_smiles.items()) == list(BBLibrary().append_smiles(smi).items())
+
+
+def test_from_smiles_was_removed():
+    assert not hasattr(BBLibrary, "from_smiles")
 
 
 def test_generated_names_skip_names_already_used(tmp_path):
@@ -550,14 +552,14 @@ def test_labels_round_trip_and_repr(two_sdfs, tmp_path):
     assert repr(back) == "BBLibrary(n=3, labels=['amines_A', 'amines_B'])"
 
 
-def test_from_smiles_and_from_dict_labels(tmp_path):
+def test_append_smiles_and_from_dict_labels(tmp_path):
     smi = tmp_path / "acids.v2.smi"
     smi.write_text("OC(=O)C a\n", encoding="utf-8")
-    assert BBLibrary.from_smiles(smi).labels == ["acids.v2"]
+    assert BBLibrary().append_smiles(smi).labels == ["acids.v2"]
     gz = tmp_path / "amines.smi.gz"
     gz.write_bytes(gzip.compress(b"CCN a\n"))
-    assert BBLibrary.from_smiles(gz).labels == ["amines"]
-    assert BBLibrary.from_smiles(smi, label="x").labels == ["x"]
+    assert BBLibrary().append_smiles(gz).labels == ["amines"]
+    assert BBLibrary().append_smiles(smi, label="x").labels == ["x"]
     assert BBLibrary.from_dict({"CCN": "a"}).labels == ["library"]
     assert BBLibrary.from_dict({"CCN": "a"}, "amines").labels == ["amines"]
     with pytest.raises(ValueError):
