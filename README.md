@@ -13,9 +13,11 @@ public API, without changing it, to add:
   alone or together with the bundled reactions.
 * **Post-enumeration deprotection**: `deprotect_smiles()` and
   `get_deprotections()` remove common protecting groups from products.
-* **Multi-step pipelines**: `BBLibrary` and `ReactionPipeline` chain reaction,
-  deprotection and filter steps on labelled building-block libraries, keep the
-  provenance of every product, and write CSV, SDF or SMILES files.
+* **Building block library**: `BBLibrary` reads, labels, combines, cleans and
+  saves building blocks from one or more SDF or SMILES files.
+* **Multi-step pipelines**: `ReactionPipeline` chains reaction, deprotection
+  and filter steps on building-block libraries, keeps the provenance of every
+  product, and writes CSV, SDF or SMILES files.
 
 This repository holds only rxnpipeline. smartreact is not included or
 modified; it is installed as a dependency from upstream commit `a87275a`
@@ -288,58 +290,106 @@ for d in get_deprotections():
 | Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
 | Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
 
-### Multi-step pipelines
+### Building block library
 
-* `BBLibrary` is a `{canonical_smiles: name}` library in which every molecule
-  also has a **label** naming its source. It reads one or more SDF files
-  (names from any SDF property), a `.smi` file with `BBLibrary.from_smiles()`,
-  or a dict with `BBLibrary.from_dict()`. Libraries join with
-  `BBLibrary.combine(a, b, ...)` or `a + b`; `.subset(*labels)`, `.labels`,
-  `.get_labels()` and `.label_counts()` work with the labels.
-* `.clean()` cleans all molecules together and returns a new library. Each
-  molecule keeps its own label and the log has one summary per label;
-  `.clean("amines")` puts them all under one shared label instead. When
-  molecules from different files clean to the same structure, the first name
-  and label are kept.
-* Reading SDF files and `.clean()` take `n_cores` (`0` or `-1` = all CPUs)
-  and show a progress bar unless `progress=False`; the result does not depend
-  on `n_cores`.
-* `.save(path)` writes a processed library, labels included, and
-  `BBLibrary.load(path)` reads it back unchanged, so large SDF files only have
-  to be read and cleaned once.
-* `ReactionPipeline` runs the steps. Each step returns a **new** pipeline, so
-  intermediate results can be reused and inputs are never modified. The
-  products of one `react()` step are the first reactants of the next.
+`BBLibrary` is a read-only `{canonical_smiles: name}` mapping (`len`,
+iteration, `lib[smiles]`, `in`, `.items()`) in which every molecule also has a
+**label** naming its source, e.g. a vendor or a file. It can be passed
+wherever a `{smiles: name}` dict is expected, such as `ReactionPipeline` and
+`react()`. Methods that change a library return a new one; the original is
+never modified.
 
-Reading several SDF files, cleaning them together and saving the result once:
+#### Reading building blocks
 
 ```python
 from rxnpipeline import BBLibrary
 
-if __name__ == "__main__":  # required in scripts when n_cores > 1
-    # one label per file: the file name ("amines_A", "amines_B") ...
-    amines = BBLibrary(["/data/bb/amines_A.sdf", "/data/bb/amines_B.sdf"],
-                       name_property="ID", n_cores=8)
-    # ... or chosen ones: BBLibrary({"enamine": path_a, "mcule": path_b}, ...)
-    # ... or one shared label: BBLibrary([path_a, path_b], label="amines", ...)
-    amines = amines.clean(n_cores=8)         # per-label summaries, labels kept
-    # amines.clean("amines", n_cores=8)      # all under the shared label "amines"
-    amines.save("/data/bb/amines_clean.smi.gz")
+# one SDF file; names from the SDF title line ("_Name", the default) or any property
+acids = BBLibrary("/data/bb/acids.sdf", name_property="ID")
 
-    # files whose names are in different SDF properties: read, then combine
-    vendor_c = BBLibrary("/data/bb/amines_C.sdf", name_property="Catalog_ID")
-    amines = (amines + vendor_c).clean()
+# several SDF files, read in order
+amines = BBLibrary(["/data/bb/amines_A.sdf", "/data/bb/amines_B.sdf"], name_property="ID")
+amines.labels         # ['amines_A', 'amines_B']: one label per file, from the file name
+
+# chosen labels, or one shared label for all files
+BBLibrary({"enamine": "/data/bb/amines_A.sdf", "mcule": "/data/bb/amines_B.sdf"}, "ID")
+BBLibrary(["/data/bb/amines_A.sdf", "/data/bb/amines_B.sdf"], "ID", label="amines")
+
+# a SMILES file ("SMILES name" lines; .gz is decompressed on the fly)
+halides = BBLibrary.from_smiles("/data/bb/halides.smi")                # label 'halides'
+
+# an existing dict
+extra = BBLibrary.from_dict({"NCC": "ethylamine"}, label="in_house")
+```
+
+* SMILES are canonical and isomeric. Records RDKit cannot parse are skipped,
+  each with a warning, and counted in the INFO log summary of their file.
+* Records without a name get generated names (`mol_1`, `mol_2`, ...; change
+  the prefix with `fallback_prefix`), numbered across all files of one call.
+* A structure found more than once, also in different files, keeps its first
+  name and label; later copies are counted as duplicates.
+
+#### Labels and combining libraries
+
+```python
+amines.label_counts()                # {'amines_A': 2010, 'amines_B': 1044}
+amines.get_labels()                  # label of each molecule, in the order of get_smiles()
+from_a = amines.subset("amines_A")   # only the molecules with these labels
+
+# files whose names are in different SDF properties: read separately, then combine
+vendor_c = BBLibrary("/data/bb/amines_C.sdf", name_property="Catalog_ID", fallback_prefix="C")
+all_amines = amines + vendor_c       # same as BBLibrary.combine(amines, vendor_c)
+```
+
+`combine()` keeps every molecule's label (plain dicts get `"library"`), keeps
+the first name and label of a repeated structure, and warns when two molecules
+end up with the same name; different `fallback_prefix` values avoid that.
+
+#### Cleaning
+
+`.clean()` runs smartreact's `clean_smiles` (salt stripping, normalization,
+neutralization) on all molecules together and returns a new library.
+Molecules that fail are dropped and counted. When several molecules clean to
+the same structure, also across labels, the first name and label are kept.
+
+```python
+clean = all_amines.clean()          # each molecule keeps its label
+# INFO amines_A: 2010 -> 1987 unique after cleaning (2 failed, 21 merged)
+# INFO amines_B: 1044 -> 1002 unique after cleaning (0 failed, 42 merged)
+# INFO amines_C: ...
+# INFO All labels: ... -> ... unique after cleaning
+
+shared = all_amines.clean("amines")  # all cleaned molecules get the shared label "amines"
+```
+
+*merged* counts molecules whose cleaned structure was already kept, possibly
+from an earlier label.
+
+#### Large libraries: parallel runs and progress
+
+Reading SDF files and `.clean()` take `n_cores` (`0` or `-1` = all CPUs) and
+show a progress bar (a widget in notebooks, text on stderr otherwise) unless
+`progress=False`. The result does not depend on `n_cores`. SDF workers read
+their own byte range of the file, so no molecule data is sent to them. In
+scripts, put parallel code under `if __name__ == "__main__":` (see
+[Parallel runs](#parallel-runs-and-the-spawn-start-method)):
+
+```python
+if __name__ == "__main__":
+    amines = BBLibrary(["/data/bb/amines_A.sdf", "/data/bb/amines_B.sdf"], "ID", n_cores=8)
+    amines = amines.clean(n_cores=8)
+```
+
+#### Saving and loading
+
+A large SDF only has to be read and cleaned once:
+
+```python
+amines.save("/data/bb/amines_clean.smi.gz")         # labels included
 
 # later, in another session
 amines = BBLibrary.load("/data/bb/amines_clean.smi.gz")
-amines.label_counts()           # {'amines_A': 2010, 'amines_B': 1044}
-from_a = amines.subset("amines_A")
 ```
-
-Generated names (`mol_1`, `mol_2`, ... for records without a name) are
-numbered across all files of one `BBLibrary(...)` call. `combine()` warns when
-two molecules end up with the same name; give the libraries different
-`fallback_prefix` values to avoid that.
 
 The saved file is tab-separated text, gzip-compressed when the path ends in
 `.gz` (about 10x smaller than plain text and far smaller than the SDF):
@@ -357,7 +407,25 @@ triple bond in SMILES) or
 the header and the molecule count (a truncated file raises `ValueError`) and
 warns when the file was written with another RDKit version; then
 `load(path, validate=True)` re-canonicalizes every SMILES. `save()` refuses
-names and labels containing tabs or line breaks.
+names and labels containing tabs or line breaks, creates missing parent
+folders and logs a warning for a relative output path.
+
+#### Other accessors
+
+| Method | Returns |
+| --- | --- |
+| `get_smiles()`, `get_names()`, `get_labels()` | Lists in insertion order |
+| `get_library()` | A plain `{smiles: name}` dict (a copy) |
+| `labels`, `label_counts()` | Distinct labels; `{label: count}` |
+| `repr(lib)` | `BBLibrary(n=3054, labels=['amines_A', 'amines_B'])` |
+
+### Multi-step pipelines
+
+`ReactionPipeline` runs reaction, deprotection and filter steps on
+[building-block libraries](#building-block-library) or plain `{smiles: name}`
+dicts. Each step returns a **new** pipeline, so intermediate results can be
+reused and inputs are never modified. The products of one `react()` step are
+the first reactants of the next.
 
 A full pipeline:
 
