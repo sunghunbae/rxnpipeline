@@ -112,7 +112,7 @@ def test_bblibrary_clean_returns_new_library_and_keeps_original(tmp_path):
     write_sdf(sdf, [("CCN.Cl", "salt"), ("CCN", "free")])
     lib = BBLibrary().append_sdf(sdf)
     before = lib.get_library()
-    cleaned = lib.clean("amines")
+    cleaned = lib.clean()
     assert isinstance(cleaned, BBLibrary) and cleaned is not lib
     assert cleaned.get_library() == {"CCN": "salt"}  # first name kept on merge
     assert lib.get_library() == before

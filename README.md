@@ -148,8 +148,8 @@ from rxnpipeline import BBLibrary, ReactionPipeline
 logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
 
 if __name__ == "__main__":  # required in scripts when n_cores > 1
-    acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").clean("acids")
-    amines = BBLibrary.from_smiles("/data/bb/amines.smi").clean("amines")
+    acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").label("acids").clean()
+    amines = BBLibrary.from_smiles("/data/bb/amines.smi").label("amines").clean()
 
     result = (
         ReactionPipeline(acids)
@@ -343,8 +343,15 @@ amines.label_counts()                # {'amines_A': 2010, 'amines_B': 1044, 'ami
 amines.get_labels()                  # label of each molecule, in the order of get_smiles()
 from_a = amines.subset("amines_A")   # only the molecules with these labels
 
+vendor = amines.label("amines_B", "vendor_B")  # rename one label, others unchanged
+shared = amines.label("amines")                # put every molecule under one label
+
 all_bb = amines + acids              # same as BBLibrary.combine(amines, acids)
 ```
+
+`label(new_label)` and `label(old_label, new_label)` return a new library;
+renaming onto a label that already exists joins the two groups, and an
+unknown `old_label` raises `ValueError`.
 
 `combine()` keeps every molecule's label (plain dicts get `"library"`), keeps
 the first name and label of a repeated structure, warns when two molecules
@@ -364,7 +371,7 @@ clean = amines.clean()          # each molecule keeps its label
 # INFO amines_C: ...
 # INFO All labels: ... -> ... unique after cleaning
 
-shared = amines.clean("amines")  # all cleaned molecules get the shared label "amines"
+shared = amines.label("amines").clean()  # one shared label, one summary
 ```
 
 *merged* counts molecules whose cleaned structure was already kept, possibly
@@ -450,8 +457,8 @@ from rxnpipeline import BBLibrary, ReactionPipeline
 logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
 
 if __name__ == "__main__":  # required in scripts when n_cores > 1
-    acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").clean("acids")
-    amines = BBLibrary.from_smiles("/data/bb/amines.smi").clean("amines")
+    acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").label("acids").clean()
+    amines = BBLibrary.from_smiles("/data/bb/amines.smi").label("amines").clean()
 
     result = (
         ReactionPipeline(acids)

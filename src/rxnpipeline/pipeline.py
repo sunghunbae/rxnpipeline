@@ -29,7 +29,12 @@ Example
     from rxnpipeline import BBLibrary, ReactionPipeline
 
     if __name__ == "__main__":  # required when n_cores > 1 (spawn/forkserver)
-        amines = BBLibrary().append_sdf("/data/bb/amines.sdf", name_property="ID").clean("amines")
+        amines = (
+            BBLibrary()
+            .append_sdf("/data/bb/amines.sdf", name_property="ID")
+            .label("amines")
+            .clean()
+        )
 
         result = (
             ReactionPipeline({"OC(=O)c1ccc(F)nc1": "core"})

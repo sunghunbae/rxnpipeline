@@ -257,9 +257,9 @@ class BBLibrary(Mapping[str, str]):
     ``a + b``) joins libraries.
 
     Every molecule carries a *label* naming its source (see
-    :meth:`get_labels`, :attr:`labels` and :meth:`subset`).
-    :meth:`clean` cleans all molecules together and reports per label, or
-    puts them all under one shared label.
+    :meth:`get_labels`, :attr:`labels` and :meth:`subset`); :meth:`label`
+    renames one label or puts all molecules under one shared label.
+    :meth:`clean` cleans all molecules together and reports per label.
 
     Parameters
     ----------
@@ -608,6 +608,40 @@ class BBLibrary(Mapping[str, str]):
             {s: self._library[s] for s in smiles}, {s: self._labels[s] for s in smiles}
         )
 
+    def label(self, label: str, new_label: str | None = None, /) -> BBLibrary:
+        """Return a new library with changed labels; this one is left unchanged.
+
+        ``lib.label("amines")`` puts every molecule under the label
+        ``"amines"``.  ``lib.label("amines_B", "amines")`` renames only the
+        label ``"amines_B"``; molecules with other labels keep theirs.
+        Renaming to a label already in the library joins the two groups.
+        Names and the order of the molecules do not change.
+
+        Parameters
+        ----------
+        label : str
+            With one argument, the new label of all molecules.  With two, the
+            label to rename.
+        new_label : str, optional
+            The new name of *label*.
+
+        Raises
+        ------
+        ValueError
+            If the new label is not a non-empty string, or the label to rename
+            is not in the library.
+        """
+        if new_label is None:
+            new = _check_label(label)
+            return self._derive(dict(self._library), dict.fromkeys(self._library, new))
+        new = _check_label(new_label)
+        if label not in set(self._labels.values()):
+            raise ValueError(f"Unknown label {label!r}; the library has {self.labels}")
+        return self._derive(
+            dict(self._library),
+            {s: new if lab == label else lab for s, lab in self._labels.items()},
+        )
+
     def get_smiles(self) -> list[str]:
         """Return the SMILES in insertion order."""
         return list(self._library)
@@ -768,7 +802,6 @@ class BBLibrary(Mapping[str, str]):
 
     def clean(
         self,
-        label: str | None = None,
         *,
         n_cores: int | None = None,
         progress: bool | None = None,
@@ -779,16 +812,14 @@ class BBLibrary(Mapping[str, str]):
         stripping, normalization, neutralization).  Molecules that fail are
         dropped and counted.  All molecules are cleaned together, so when
         several SMILES clean to the same structure, also across labels, the
-        first name and label are kept.
+        first name and label are kept.  Each molecule keeps its label, and one
+        summary per label is logged (``"amines_B: 120 -> 98 unique ... (3
+        failed, 19 merged)"``; *merged* counts molecules that cleaned to a
+        structure already kept, possibly from an earlier label).  For one
+        shared label, use :meth:`label` first: ``lib.label("amines").clean()``.
 
         Parameters
         ----------
-        label : str, optional
-            None (default) keeps each molecule's own label and logs one
-            summary per label (``"amines_B: 120 -> 98 unique ... (3 failed, 19
-            merged)"``; *merged* counts molecules that cleaned to a structure
-            already kept, possibly from an earlier label).  A string puts all
-            molecules under this shared label, with one summary.
         n_cores : int, optional
             Worker processes; ``0`` or ``-1`` means all CPUs.  Default: the
             library's :attr:`n_cores`.  The result is identical for every
@@ -798,9 +829,7 @@ class BBLibrary(Mapping[str, str]):
         """
         n_cores = self._n_cores if n_cores is None else n_cores
         progress = self._progress if progress is None else progress
-        labels = (
-            self._labels if label is None else dict.fromkeys(self._library, _check_label(label))
-        )
+        labels = self._labels
         smiles = list(self._library)
         n_workers = _resolve_n_cores(n_cores)
         size = _chunk_size(len(smiles), n_workers)

@@ -115,7 +115,7 @@ def test_progress_bar_shown_only_when_requested(tmp_path, capsys):
     path.write_text("".join(GOOD))
     BBLibrary(progress=False).append_sdf(path).clean()  # setting inherited by clean()
     assert capsys.readouterr().err == ""
-    BBLibrary(progress=True).append_sdf(path).clean("amines")
+    BBLibrary(progress=True).append_sdf(path).label("amines").clean()
     err = capsys.readouterr().err
     assert "Reading bb.sdf" in err and "5/5" in err
     assert "Cleaning amines" in err
@@ -139,8 +139,8 @@ def test_clean_parallel_equals_serial_and_keeps_input(monkeypatch):
     )
     before = list(lib.items())
     monkeypatch.setattr(bb, "CHUNK_SIZE", 4)
-    serial = lib.clean("t", progress=False)
-    parallel = lib.clean("t", n_cores=2, progress=False)
+    serial = lib.clean(progress=False)
+    parallel = lib.clean(n_cores=2, progress=False)
     assert list(parallel.items()) == list(serial.items())
     assert serial["CCN"] == "salt"  # first name kept on merge
     assert "not_a_smiles" not in serial.get_names()
@@ -274,7 +274,7 @@ def test_load_other_rdkit_version_warns_and_validate_recanonicalizes(tmp_path, c
 def test_full_round_trip_from_sdf(tmp_path):
     sdf = tmp_path / "bb.sdf"
     sdf.write_text("".join(GOOD))
-    lib = BBLibrary(progress=False).append_sdf(sdf, "ID").clean("bb")
+    lib = BBLibrary(progress=False).append_sdf(sdf, "ID").label("bb").clean()
     lib.save(tmp_path / "bb.smi.gz")
     back = BBLibrary.load(tmp_path / "bb.smi.gz")
     assert list(back.items()) == list(lib.items())
@@ -437,12 +437,60 @@ def test_clean_individual_labels(two_sdfs, caplog):
 def test_clean_shared_label(two_sdfs, caplog):
     lib = read_all(two_sdfs)
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
-        shared = lib.clean("amines", progress=False)
+        shared = lib.label("amines").clean(progress=False)
     assert list(shared.items()) == list(lib.clean(progress=False).items())
     assert shared.labels == ["amines"]
     assert "amines: 4 -> 3 unique after cleaning (0 failed, 1 merged)" in caplog.text
     assert "All labels" not in caplog.text
     assert lib.labels == ["amines_A", "amines_B"]
+
+
+def test_clean_no_longer_takes_a_label(two_sdfs):
+    with pytest.raises(TypeError):
+        read_all(two_sdfs).clean("amines")  # type: ignore[misc]
+
+
+def test_label_puts_all_molecules_under_one_label(two_sdfs):
+    lib = read_all(two_sdfs)
+    before = (list(lib.items()), lib.get_labels())
+    relabelled = lib.label("amines")
+    assert relabelled is not lib
+    assert list(relabelled.items()) == before[0]  # names and order unchanged
+    assert relabelled.get_labels() == ["amines"] * len(lib)
+    assert (list(lib.items()), lib.get_labels()) == before  # input unchanged
+
+
+def test_label_renames_one_label(two_sdfs):
+    lib = read_all(two_sdfs)
+    before = lib.get_labels()
+    renamed = lib.label("amines_B", "vendor_B")
+    assert renamed.get_labels() == ["vendor_B" if lab == "amines_B" else lab for lab in before]
+    assert renamed.labels == ["amines_A", "vendor_B"]
+    assert list(renamed.items()) == list(lib.items())
+    assert lib.get_labels() == before  # input unchanged
+
+
+def test_label_rename_onto_existing_label_joins_groups(two_sdfs):
+    lib = read_all(two_sdfs)
+    joined = lib.label("amines_B", "amines_A")
+    assert joined.label_counts() == {"amines_A": len(lib)}
+
+
+def test_label_keeps_settings():
+    base = BBLibrary.from_dict({"CCN": "a"}, n_cores=3, progress=False)
+    for derived in (base.label("x"), base.label("library", "x")):
+        assert (derived.n_cores, derived.progress) == (3, False)
+
+
+def test_label_errors(two_sdfs):
+    lib = read_all(two_sdfs)
+    with pytest.raises(ValueError, match="Unknown label 'nope'"):
+        lib.label("nope", "x")
+    for bad in ("", "  "):
+        with pytest.raises(ValueError, match="non-empty"):
+            lib.label(bad)
+        with pytest.raises(ValueError, match="non-empty"):
+            lib.label("amines_A", bad)
 
 
 def test_clean_labels_parallel_equals_serial(two_sdfs, monkeypatch):
