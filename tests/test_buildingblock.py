@@ -69,7 +69,7 @@ def test_sdf_matches_previous_reader(tmp_path, monkeypatch, case, prop, n_cores)
     path = tmp_path / f"{case}.sdf"
     path.write_bytes(SDF_CASES[case].encode())
     monkeypatch.setattr(bb, "CHUNK_SIZE", 2)  # several chunks even for 5 records
-    lib = BBLibrary(path, prop, n_cores=n_cores, progress=False)
+    lib = BBLibrary(n_cores=n_cores, progress=False).append_sdf(path, prop)
     assert list(lib.items()) == list(old_reader(path, prop).items())
 
 
@@ -78,9 +78,10 @@ def test_sdf_parallel_equals_serial_on_many_chunks(tmp_path, monkeypatch):
     path = tmp_path / "many.sdf"
     path.write_text("".join(record(s, f"bb{i}") for i, s in enumerate(smiles)) + BAD_RECORD)
     monkeypatch.setattr(bb, "CHUNK_SIZE", 7)
-    serial = BBLibrary(path, n_cores=1, progress=False)
+    serial = BBLibrary(n_cores=1, progress=False).append_sdf(path)
     for n in (2, 3, 0):
-        assert list(BBLibrary(path, n_cores=n, progress=False).items()) == list(serial.items())
+        parallel = BBLibrary(n_cores=n, progress=False).append_sdf(path)
+        assert list(parallel.items()) == list(serial.items())
     assert len(serial) == len(smiles)
 
 
@@ -88,7 +89,7 @@ def test_sdf_failed_records_are_reported(tmp_path, caplog):
     path = tmp_path / "bad.sdf"
     path.write_text(GOOD[0] + BAD_RECORD)
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
-        lib = BBLibrary(path, progress=False)
+        lib = BBLibrary(progress=False).append_sdf(path)
     assert len(lib) == 1
     assert "Skipping record 1" in caplog.text
     assert "(1 failed, 0 duplicates, 0 auto-named)" in caplog.text
@@ -97,14 +98,14 @@ def test_sdf_failed_records_are_reported(tmp_path, caplog):
 def test_sdf_empty_file_gives_empty_library(tmp_path):
     path = tmp_path / "empty.sdf"
     path.write_bytes(b"")
-    assert len(BBLibrary(path, progress=False)) == 0
+    assert len(BBLibrary(progress=False).append_sdf(path)) == 0
 
 
 def test_sdf_non_utf8_name_is_reported(tmp_path, caplog):
     path = tmp_path / "latin1.sdf"
     path.write_bytes(record("CCN", "caf\u00e9").encode("latin-1"))
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
-        lib = BBLibrary(path, progress=False)
+        lib = BBLibrary(progress=False).append_sdf(path)
     assert lib.get_names() == ["caf\ufffd"]
     assert "not valid UTF-8" in caplog.text
 
@@ -112,14 +113,15 @@ def test_sdf_non_utf8_name_is_reported(tmp_path, caplog):
 def test_progress_bar_shown_only_when_requested(tmp_path, capsys):
     path = tmp_path / "bb.sdf"
     path.write_text("".join(GOOD))
-    lib = BBLibrary(path, progress=False)
-    lib.clean(progress=False)
+    BBLibrary(progress=False).append_sdf(path).clean()  # setting inherited by clean()
     assert capsys.readouterr().err == ""
-    lib = BBLibrary(path, progress=True)
-    lib.clean("amines", progress=True)
+    BBLibrary(progress=True).append_sdf(path).clean("amines")
     err = capsys.readouterr().err
     assert "Reading bb.sdf" in err and "5/5" in err
     assert "Cleaning amines" in err
+    BBLibrary(progress=True).append_sdf(path).clean(progress=False)  # explicit wins
+    err = capsys.readouterr().err
+    assert "Reading bb.sdf" in err and "Cleaning" not in err
 
 
 # --------------------------------------------------------------------------- #
@@ -272,7 +274,7 @@ def test_load_other_rdkit_version_warns_and_validate_recanonicalizes(tmp_path, c
 def test_full_round_trip_from_sdf(tmp_path):
     sdf = tmp_path / "bb.sdf"
     sdf.write_text("".join(GOOD))
-    lib = BBLibrary(sdf, "ID", progress=False).clean("bb", progress=False)
+    lib = BBLibrary(progress=False).append_sdf(sdf, "ID").clean("bb")
     lib.save(tmp_path / "bb.smi.gz")
     back = BBLibrary.load(tmp_path / "bb.smi.gz")
     assert list(back.items()) == list(lib.items())
@@ -290,6 +292,14 @@ def two_sdfs(tmp_path) -> tuple[Path, Path]:
     return a, b
 
 
+def read_all(paths: tuple[Path, ...], n_cores: int = 1) -> BBLibrary:
+    """Append every SDF file in *paths*, in order, to an empty library."""
+    lib = BBLibrary(n_cores=n_cores, progress=False)
+    for p in paths:
+        lib = lib.append_sdf(p)
+    return lib
+
+
 def old_combined(paths: list[Path]) -> dict[str, str]:
     """Reference: the old reader on the concatenation of the files."""
     cat = paths[0].parent / "concatenated.sdf"
@@ -300,50 +310,117 @@ def old_combined(paths: list[Path]) -> dict[str, str]:
 @pytest.mark.parametrize("n_cores", [1, 2])
 def test_several_files_equal_concatenated_file(two_sdfs, monkeypatch, n_cores):
     monkeypatch.setattr(bb, "CHUNK_SIZE", 1)
-    lib = BBLibrary(list(two_sdfs), n_cores=n_cores, progress=False)
+    lib = read_all(two_sdfs, n_cores=n_cores)
     assert list(lib.items()) == list(old_combined(list(two_sdfs)).items())
     assert lib["CCN"] == "ethyl"  # duplicate in the second file keeps the first name
-    assert lib.get_names()[1:3] == ["mol_1", "mol_2"]  # one counter over all files
+    assert lib.get_names()[1:3] == ["mol_1", "mol_2"]  # generated names unique across appends
     assert lib.get_labels() == ["amines_A", "amines_A", "amines_B", "amines_B"]
     assert lib.labels == ["amines_A", "amines_B"]
     assert lib.label_counts() == {"amines_A": 2, "amines_B": 2}
 
 
-def test_labels_from_mapping_and_shared_label(two_sdfs):
+def test_append_labels(two_sdfs):
     a, b = two_sdfs
-    lib = BBLibrary({"vendor1": a, "vendor2": b}, progress=False)
+    empty = BBLibrary(progress=False)
+    lib = empty.append_sdf(a, label="vendor1").append_sdf(b, label="vendor2")
     assert lib.labels == ["vendor1", "vendor2"]
-    shared = BBLibrary([a, b], label="amines", progress=False)
+    shared = empty.append_sdf(a, label="amines").append_sdf(b, label="amines")
     assert shared.labels == ["amines"] and list(shared.items()) == list(lib.items())
-    assert BBLibrary(a, progress=False).labels == ["amines_A"]
-    assert BBLibrary(a, label="x", progress=False).labels == ["x"]
-    with pytest.raises(ValueError, match="mapping"):
-        BBLibrary({"v": a}, label="x")
-    with pytest.raises(ValueError, match="No SDF"):
-        BBLibrary([])
+    assert empty.append_sdf(a).labels == ["amines_A"]
+    assert len(empty) == 0 and empty.labels == []  # appending never modifies a library
     with pytest.raises(ValueError, match="non-empty"):
-        BBLibrary({"": a})
+        empty.append_sdf(a, label="")
     with pytest.raises(FileNotFoundError):
-        BBLibrary([a, a.parent / "missing.sdf"])
+        empty.append_sdf(a.parent / "missing.sdf")
+
+
+def test_append_sdf_name_property_per_file(tmp_path):
+    a, b = tmp_path / "vendor_a.sdf", tmp_path / "vendor_b.sdf"
+    a.write_text(record("CCN", "title", {"ID": "A-1"}) + record("CCCN", "t", {"ID": "A-2"}))
+    b.write_text(record("NCCO", "title", {"Catalog_ID": "B-1"}) + record("NCCC", "t"))
+    lib = (
+        BBLibrary(progress=False)
+        .append_sdf(a, name_property="ID")
+        .append_sdf(b, "Catalog_ID", fallback_prefix="B")
+    )
+    # each file uses its own name property; NCCC is CCCN again, so it is a duplicate
+    assert list(lib.items()) == [("CCN", "A-1"), ("CCCN", "A-2"), ("NCCO", "B-1")]
+    assert lib.get_labels() == ["vendor_a", "vendor_a", "vendor_b"]
+
+
+def test_append_sdf_and_smiles_fluent_chain(two_sdfs, tmp_path):
+    a, _ = two_sdfs
+    smi = tmp_path / "acids.smi"
+    smi.write_text("OC(=O)C acetic\nOC(=O)CC\nCCN ethyl_again\n")
+    lib = BBLibrary(progress=False).append_sdf(a).append_smiles(smi)
+    assert list(lib.items()) == [
+        ("CCN", "ethyl"),
+        ("Nc1ccccc1", "mol_1"),
+        ("CC(=O)O", "acetic"),
+        ("CCC(=O)O", "mol_2"),  # mol_1 is taken by the SDF file
+    ]
+    assert lib.get_labels() == ["amines_A", "amines_A", "acids", "acids"]
+    from_smiles = BBLibrary.from_smiles(smi)
+    assert list(from_smiles.items()) == list(BBLibrary().append_smiles(smi).items())
+
+
+def test_generated_names_skip_names_already_used(tmp_path):
+    smi = tmp_path / "unnamed.smi"
+    smi.write_text("CCN\nCCCN\n")
+    lib = BBLibrary.from_dict({"CCO": "mol_1"}).append_smiles(smi)
+    assert lib.get_names() == ["mol_1", "mol_2", "mol_3"]
+
+
+def test_append_warns_about_shared_names(tmp_path, caplog):
+    a, b = tmp_path / "a.smi", tmp_path / "b.smi"
+    a.write_text("CCN X1\n")
+    b.write_text("CCCN X1\nCCCCN X2\n")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        lib = BBLibrary().append_smiles(a).append_smiles(b)
+    assert lib.get_names() == ["X1", "X1", "X2"]
+    assert "1 molecules from" in caplog.text and "share a name" in caplog.text
+
+
+def test_settings_are_kept_by_derived_libraries(two_sdfs, tmp_path, monkeypatch):
+    a, b = two_sdfs
+    lib = BBLibrary(n_cores=3, progress=False).append_sdf(a).append_sdf(b)
+    assert (lib.n_cores, lib.progress) == (3, False)
+    for derived in (lib.clean(), lib.subset("amines_A"), lib + {"CCO": "x"}):
+        assert (derived.n_cores, derived.progress) == (3, False)
+    assert BBLibrary().n_cores == 1 and BBLibrary().progress is True
+    lib.save(tmp_path / "lib.smi")
+    loaded = BBLibrary.load(tmp_path / "lib.smi", n_cores=2, progress=False)
+    assert (loaded.n_cores, loaded.progress) == (2, False)
+    assert BBLibrary.from_dict({"CCN": "a"}, n_cores=4).n_cores == 4
+    seen: list[int] = []
+    real = bb._resolve_n_cores
+    monkeypatch.setattr(bb, "_resolve_n_cores", lambda n: seen.append(n) or real(1))
+    lib.clean()
+    lib.clean(n_cores=5)
+    assert seen == [3, 5]  # clean() uses the library's n_cores unless given
+
+
+def test_constructor_no_longer_takes_a_path(two_sdfs):
+    with pytest.raises(TypeError):
+        BBLibrary(two_sdfs[0])
 
 
 def test_several_files_log_one_summary_per_file(two_sdfs, caplog):
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
-        BBLibrary(list(two_sdfs), progress=False)
+        read_all(two_sdfs)
     assert "Loaded 2 molecules" in caplog.text
     assert "'amines_A' (1 failed, 0 duplicates" in caplog.text
     assert "'amines_B' (0 failed, 1 duplicates, 1 auto-named)" in caplog.text
-    assert "Combined 2 sources: 4 molecules" in caplog.text
 
 
 def test_progress_bar_for_several_files(two_sdfs, capsys):
-    BBLibrary(list(two_sdfs), progress=True)
+    BBLibrary(progress=True).append_sdf(two_sdfs[0]).append_sdf(two_sdfs[1])
     err = capsys.readouterr().err
-    assert "Reading 2 files" in err and "6/6" in err
+    assert "Reading amines_A.sdf" in err and "Reading amines_B.sdf" in err
 
 
 def test_clean_individual_labels(two_sdfs, caplog):
-    lib = BBLibrary(list(two_sdfs), progress=False)
+    lib = read_all(two_sdfs)
     before = (list(lib.items()), lib.get_labels())
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
         cleaned = lib.clean(progress=False)
@@ -358,7 +435,7 @@ def test_clean_individual_labels(two_sdfs, caplog):
 
 
 def test_clean_shared_label(two_sdfs, caplog):
-    lib = BBLibrary(list(two_sdfs), progress=False)
+    lib = read_all(two_sdfs)
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
         shared = lib.clean("amines", progress=False)
     assert list(shared.items()) == list(lib.clean(progress=False).items())
@@ -369,7 +446,7 @@ def test_clean_shared_label(two_sdfs, caplog):
 
 
 def test_clean_labels_parallel_equals_serial(two_sdfs, monkeypatch):
-    lib = BBLibrary(list(two_sdfs), progress=False)
+    lib = read_all(two_sdfs)
     monkeypatch.setattr(bb, "CHUNK_SIZE", 1)
     serial = lib.clean(progress=False)
     parallel = lib.clean(n_cores=2, progress=False)
@@ -379,8 +456,8 @@ def test_clean_labels_parallel_equals_serial(two_sdfs, monkeypatch):
 
 def test_combine_and_add(two_sdfs, caplog):
     a, b = two_sdfs
-    lib_a = BBLibrary(a, progress=False)
-    lib_b = BBLibrary(b, "_Name", fallback_prefix="B", progress=False)
+    lib_a = BBLibrary(progress=False).append_sdf(a)
+    lib_b = BBLibrary(progress=False).append_sdf(b, "_Name", fallback_prefix="B")
     with caplog.at_level(logging.INFO, logger="rxnpipeline.buildingblock"):
         both = lib_a + lib_b
     assert isinstance(both, BBLibrary)
@@ -401,12 +478,12 @@ def test_combine_and_add(two_sdfs, caplog):
 def test_combine_warns_about_shared_names(two_sdfs, caplog):
     a, b = two_sdfs
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
-        BBLibrary(a, progress=False) + BBLibrary(b, progress=False)  # both have mol_1
+        read_all((a,)) + read_all((b,))  # both have mol_1
     assert "1 molecules share a name" in caplog.text
 
 
 def test_subset(two_sdfs):
-    lib = BBLibrary(list(two_sdfs), progress=False)
+    lib = read_all(two_sdfs)
     sub = lib.subset("amines_B")
     assert list(sub.items()) == [("C1CCNCC1", "mol_2"), ("CCN.Cl", "saltB")]
     assert sub.labels == ["amines_B"]
@@ -418,7 +495,7 @@ def test_subset(two_sdfs):
 
 
 def test_labels_round_trip_and_repr(two_sdfs, tmp_path):
-    lib = BBLibrary(list(two_sdfs), progress=False).clean(progress=False)
+    lib = read_all(two_sdfs).clean()
     lib.save(tmp_path / "out.smi.gz")
     back = BBLibrary.load(tmp_path / "out.smi.gz")
     assert list(back.items()) == list(lib.items()) and back.get_labels() == lib.get_labels()
@@ -450,8 +527,8 @@ import rxnpipeline.buildingblock as bb
 def main():
     multiprocessing.set_start_method({method!r}, force=True)
     bb.CHUNK_SIZE = 2
-    serial = BBLibrary({sdf!r}, progress=False)
-    parallel = BBLibrary({sdf!r}, n_cores=2, progress=False)
+    serial = BBLibrary(progress=False).append_sdf({sdf!r})
+    parallel = BBLibrary(n_cores=2, progress=False).append_sdf({sdf!r})
     assert list(parallel.items()) == list(serial.items()), (serial, parallel)
     cleaned = serial.clean(progress=False)
     assert list(serial.clean(n_cores=2, progress=False).items()) == list(cleaned.items())

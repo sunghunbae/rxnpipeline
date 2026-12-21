@@ -5,12 +5,13 @@
 # See NOTICE.
 """Building-block libraries: :class:`BBLibrary`, a ``{canonical_smiles: name}`` mapping.
 
-A library can combine several SDF files (or libraries, with
-:meth:`BBLibrary.combine` or ``+``); every molecule keeps the label of the
-source it came from.  Reading SDF files and :meth:`BBLibrary.clean` can use
-several processes (``n_cores``) and show a progress bar (``progress``).  A
-processed library is saved with :meth:`BBLibrary.save` and read back with
-:meth:`BBLibrary.load`.
+A library starts empty, ``BBLibrary(n_cores=..., progress=...)``, and is filled
+in a fluent chain with :meth:`BBLibrary.append_sdf` (each SDF file with its own
+name property) and :meth:`BBLibrary.append_smiles`; libraries can also be
+joined with :meth:`BBLibrary.combine` or ``+``.  Every molecule keeps the label
+of the source it came from.  Reading SDF files and :meth:`BBLibrary.clean` use
+the library's ``n_cores`` and ``progress`` settings.  A processed library is
+saved with :meth:`BBLibrary.save` and read back with :meth:`BBLibrary.load`.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import io
 import logging
 import mmap
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import IO
 
@@ -50,10 +51,8 @@ _TERMINATOR = re.compile(rb"^\$\$\$\$[^\n]*(?:\n|\Z)", re.MULTILINE)
 
 # (location for messages, canonical SMILES or "" if unparseable, raw name)
 Entry = tuple[str, str, str]
-# (index into the list of sources, location, canonical SMILES or "", raw name)
-SourcedEntry = tuple[int, str, str, str]
-# (description for messages, label)
-Source = tuple[str, str]
+# (location for messages, canonical SMILES or "" if unparseable, raw name, label)
+LabelledEntry = tuple[str, str, str, str]
 # (path, first byte, end byte, index of first record, number of records, name property)
 SdfTask = tuple[str, int, int, int, int, str]
 
@@ -156,32 +155,37 @@ def _clean_chunk(smiles: list[str]) -> list[str | None]:
     return [clean_smiles(s) for s in smiles]
 
 
-def _build_library(
-    entries: Iterable[SourcedEntry],
-    sources: Sequence[Source],
+def _merge_entries(
+    library: dict[str, str],
+    labels: dict[str, str],
+    entries: Iterable[LabelledEntry],
+    source: str,
     fallback_prefix: str,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Turn entries from one or more *sources* into ``({smiles: name}, {smiles: label})``.
+) -> None:
+    """Add *entries* read from *source* to *library* and *labels* (fresh copies).
 
     Entries without a SMILES (unparseable or empty molecules) are skipped
-    with a warning, missing names are generated as
-    ``"{fallback_prefix}_{n}"`` with one counter over all sources, and
-    duplicate SMILES keep the first name and label.  One summary per source
-    is logged at INFO level.
+    with a warning.  Missing names are generated as ``"{fallback_prefix}_{n}"``,
+    skipping names already in use, so generated names stay unique across
+    appends.  A SMILES already present keeps its first name and label.  One
+    INFO summary is logged per label, and a warning when the new molecules
+    add names shared by more than one molecule.
     """
-    library: dict[str, str] = {}
-    labels: dict[str, str] = {}
-    counts = [[0, 0, 0, 0] for _ in sources]  # loaded, failed, duplicates, auto-named
+    used = set(library.values())
+    n_shared_before = len(library) - len(used)
+    counts: dict[str, list[int]] = {}  # label -> loaded, failed, duplicates, auto-named
     auto_idx = 0
-    for src, where, smi, raw_name in entries:
-        count = counts[src]
+    for where, smi, raw_name, label in entries:
+        count = counts.setdefault(label, [0, 0, 0, 0])
         if not smi:
             count[1] += 1
-            logger.warning("Skipping %s in %s: no valid molecule", where, sources[src][0])
+            logger.warning("Skipping %s in %s: no valid molecule", where, source)
             continue
         name = raw_name.strip()
         if not name:
             auto_idx += 1
+            while f"{fallback_prefix}_{auto_idx}" in used:
+                auto_idx += 1
             count[3] += 1
             name = f"{fallback_prefix}_{auto_idx}"
         if smi in library:
@@ -191,49 +195,29 @@ def _build_library(
             )
             continue
         library[smi] = name
-        labels[smi] = sources[src][1]
+        labels[smi] = label
+        used.add(name)
         count[0] += 1
-    for (desc, label), (n, n_failed, n_dup, n_auto) in zip(sources, counts, strict=True):
+    if not counts:
+        logger.info("Loaded 0 molecules from %s", source)
+    for label, (n, n_failed, n_dup, n_auto) in counts.items():
         logger.info(
             "Loaded %d molecules from %s as %r (%d failed, %d duplicates, %d auto-named)",
             n,
-            desc,
+            source,
             label,
             n_failed,
             n_dup,
             n_auto,
         )
-    if len(sources) > 1:
-        logger.info("Combined %d sources: %d molecules", len(sources), len(library))
-    return library, labels
-
-
-def _resolve_sources(
-    sdf_path: str | Path | Sequence[str | Path] | Mapping[str, str | Path],
-    label: str | None,
-) -> list[tuple[str, Path]]:
-    """``(label, resolved path)`` of every SDF file; labels default to the file stem."""
-    items: list[tuple[str | None, str | Path]]
-    if isinstance(sdf_path, (str, Path)):
-        items = [(label, sdf_path)]
-    elif isinstance(sdf_path, Mapping):
-        if label is not None:
-            raise ValueError("label cannot be used with a {label: path} mapping")
-        items = list(sdf_path.items())
-    else:
-        items = [(label, p) for p in sdf_path]
-    if not items:
-        raise ValueError("No SDF files given")
-    sources: list[tuple[str, Path]] = []
-    for lab, p in items:
-        path = Path(p).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"SDF file not found: {path}")
-        lab = _default_label(path) if lab is None else lab
-        if not isinstance(lab, str) or not lab.strip():
-            raise ValueError(f"Labels must be non-empty strings, got {lab!r} for {path}")
-        sources.append((lab, path))
-    return sources
+    n_new_shared = len(library) - len(used) - n_shared_before
+    if n_new_shared:
+        logger.warning(
+            "%d molecules from %s share a name with another molecule of the library; "
+            "use a different fallback_prefix or name property to tell them apart",
+            n_new_shared,
+            source,
+        )
 
 
 def _default_label(path: Path) -> str:
@@ -255,11 +239,22 @@ class BBLibrary(Mapping[str, str]):
     can be passed directly to :class:`ReactionPipeline` or
     :meth:`ReactionPipeline.react`.
 
-    The constructor reads one or more SDF files.  Use :meth:`from_smiles`
-    for a SMILES (``.smi``) file, :meth:`from_dict` for an existing mapping,
-    :meth:`load` for a file written by :meth:`save`, and :meth:`combine` (or
-    ``a + b``) to join libraries, e.g. SDF files with different name
-    properties.
+    The constructor makes an empty library that holds the *n_cores* and
+    *progress* settings; files are added in a fluent chain, each with its own
+    options::
+
+        amines = (
+            BBLibrary(n_cores=8)
+            .append_sdf("amines_A.sdf", name_property="ID")
+            .append_sdf("amines_B.sdf", name_property="Catalog_ID")
+            .append_smiles("amines_C.smi")
+            .clean()
+        )
+
+    Every method returns a **new** library with the same settings; this
+    one is never modified.  :meth:`from_smiles`, :meth:`from_dict` and
+    :meth:`load` start from a single source, and :meth:`combine` (or
+    ``a + b``) joins libraries.
 
     Every molecule carries a *label* naming its source (see
     :meth:`get_labels`, :attr:`labels` and :meth:`subset`).
@@ -268,34 +263,17 @@ class BBLibrary(Mapping[str, str]):
 
     Parameters
     ----------
-    sdf_path : str, Path, sequence of them, or mapping of label to path
-        SDF file(s) to read, in order.  A mapping ``{label: path}`` gives
-        each file its own label; otherwise a file's label is *label* or, if
-        that is None, the file name without extension (``amines_A.sdf`` ->
-        ``"amines_A"``).  Molecules that RDKit cannot parse are skipped,
-        each with a warning, and counted in the INFO summary of their file.
-    name_property : str, default ``"_Name"``
-        SDF property holding the building-block name.  ``"_Name"`` reads the
-        title line of each SDF record.
-    fallback_prefix : str, default ``"mol"``
-        Prefix for generated names when the property is missing or empty:
-        ``"{prefix}_1"``, ``"{prefix}_2"``, ...  The counter runs over all
-        files, so generated names are unique.
-    label : str, optional
-        Shared label for all files (not allowed with a mapping).
     n_cores : int, default 1
-        Worker processes for parsing; ``0`` or ``-1`` means all CPUs.  The
-        file is split into chunks of at most :data:`CHUNK_SIZE` records and
-        each worker reads only its own byte range, so no molecule data is
-        sent to the workers.  The result is identical for every *n_cores*.
+        Worker processes for :meth:`append_sdf` and :meth:`clean`; ``0`` or
+        ``-1`` means all CPUs.  The result is identical for every *n_cores*.
     progress : bool, default True
-        Show a progress bar (``tqdm``; a widget in notebooks, text on stderr
+        Show progress bars (``tqdm``; a widget in notebooks, text on stderr
         otherwise).
 
     Notes
     -----
-    SMILES are canonical and isomeric.  When two records give the same
-    SMILES, also in different files, the first name and label are kept and
+    SMILES are canonical and isomeric.  When a SMILES is already in the
+    library, also from an earlier file, the first name and label are kept and
     the duplicate is counted in the summary of the later file.
 
     With ``n_cores > 1`` in a script, put the code under
@@ -303,35 +281,98 @@ class BBLibrary(Mapping[str, str]):
     ``forkserver`` start methods); notebooks need no guard.
     """
 
-    def __init__(
-        self,
-        sdf_path: str | Path | Sequence[str | Path] | Mapping[str, str | Path],
-        name_property: str = "_Name",
-        fallback_prefix: str = "mol",
-        *,
-        label: str | None = None,
+    def __init__(self, *, n_cores: int = 1, progress: bool = True) -> None:
+        self._library: dict[str, str] = {}
+        self._labels: dict[str, str] = {}
+        self._n_cores = n_cores
+        self._progress = progress
+
+    @classmethod
+    def _from_parts(
+        cls,
+        library: dict[str, str],
+        labels: dict[str, str],
         n_cores: int = 1,
         progress: bool = True,
-    ) -> None:
-        files = _resolve_sources(sdf_path, label)
-        spans = [_sdf_record_spans(path) for _, path in files]
-        n_workers = _resolve_n_cores(n_cores)
-        size = _chunk_size(sum(map(len, spans)), n_workers)
+    ) -> BBLibrary:
+        obj = cls(n_cores=n_cores, progress=progress)
+        obj._library = library
+        obj._labels = labels
+        return obj
+
+    def _derive(self, library: dict[str, str], labels: dict[str, str]) -> BBLibrary:
+        """A new library with *library* and *labels* and this library's settings."""
+        return type(self)._from_parts(library, labels, self._n_cores, self._progress)
+
+    @property
+    def n_cores(self) -> int:
+        """Worker processes used by :meth:`append_sdf` and :meth:`clean`."""
+        return self._n_cores
+
+    @property
+    def progress(self) -> bool:
+        """Whether progress bars are shown."""
+        return self._progress
+
+    def append_sdf(
+        self,
+        sdf_path: str | Path,
+        name_property: str = "_Name",
+        *,
+        label: str | None = None,
+        fallback_prefix: str = "mol",
+    ) -> BBLibrary:
+        """Return a new library with the molecules of an SDF file appended.
+
+        The file is split into chunks of at most :data:`CHUNK_SIZE` records
+        and read by :attr:`n_cores` workers, each reading only its own byte
+        range, so no molecule data is sent to them.  Molecules that RDKit
+        cannot parse are skipped, each with a warning, and counted in the
+        INFO summary.
+
+        Parameters
+        ----------
+        sdf_path : str or Path
+            SDF file to read.
+        name_property : str, default ``"_Name"``
+            SDF property holding the building-block name in this file.
+            ``"_Name"`` reads the title line of each SDF record.
+        label : str, optional
+            Label of the molecules; default the file name without extension
+            (``amines_A.sdf`` -> ``"amines_A"``).
+        fallback_prefix : str, default ``"mol"``
+            Prefix for generated names when the property is missing or empty:
+            ``"{prefix}_1"``, ``"{prefix}_2"``, ..., skipping names already
+            in the library.
+
+        Raises
+        ------
+        FileNotFoundError
+            If *sdf_path* is not a file.
+        """
+        path = Path(sdf_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"SDF file not found: {path}")
+        lab = _check_label(_default_label(path) if label is None else label)
+        spans = _sdf_record_spans(path)
+        n_workers = _resolve_n_cores(self._n_cores)
+        size = _chunk_size(len(spans), n_workers)
         tasks: list[SdfTask] = []
-        task_file: list[int] = []
-        for f, ((_, path), file_spans) in enumerate(zip(files, spans, strict=True)):
-            for i in range(0, len(file_spans), size):
-                chunk = file_spans[i : i + size]
-                tasks.append((str(path), chunk[0][0], chunk[-1][1], i, len(chunk), name_property))
-                task_file.append(f)
-        desc = f"Reading {files[0][1].name}" if len(files) == 1 else f"Reading {len(files)} files"
+        for i in range(0, len(spans), size):
+            chunk = spans[i : i + size]
+            tasks.append((str(path), chunk[0][0], chunk[-1][1], i, len(chunk), name_property))
         entries = (
-            (task_file[t], where, smi, name)
-            for t, chunk_entries in _read_sdf(tasks, n_workers, progress, desc)
+            (where, smi, name, lab)
+            for _, chunk_entries in _read_sdf(
+                tasks, n_workers, self._progress, f"Reading {path.name}"
+            )
             for where, smi, name in chunk_entries
         )
-        sources = [(f"{path} (property={name_property!r})", lab) for lab, path in files]
-        self._library, self._labels = _build_library(entries, sources, fallback_prefix)
+        library, labels = dict(self._library), dict(self._labels)
+        _merge_entries(
+            library, labels, entries, f"{path} (property={name_property!r})", fallback_prefix
+        )
+        return self._derive(library, labels)
 
     @classmethod
     def from_smiles(
@@ -345,13 +386,35 @@ class BBLibrary(Mapping[str, str]):
         fallback_prefix: str = "mol",
         label: str | None = None,
     ) -> BBLibrary:
-        """Read a SMILES (``.smi``) file, one molecule per line.
+        """Read a SMILES file; shortcut for ``BBLibrary().append_smiles(...)``."""
+        return cls().append_smiles(
+            smi_path,
+            delimiter=delimiter,
+            smiles_column=smiles_column,
+            name_column=name_column,
+            header=header,
+            fallback_prefix=fallback_prefix,
+            label=label,
+        )
 
-        Blank lines and lines starting with ``#`` are skipped.  Molecules
-        that RDKit cannot parse, and lines without a SMILES column, are
-        skipped, each with a warning, and counted in the INFO summary.  Files written by
-        :meth:`ReactionPipeline.write_smi` can be read back with the same
-        ``delimiter`` and ``header`` settings.
+    def append_smiles(
+        self,
+        smi_path: str | Path,
+        *,
+        delimiter: str | None = None,
+        smiles_column: int = 0,
+        name_column: int | None = 1,
+        header: bool = False,
+        fallback_prefix: str = "mol",
+        label: str | None = None,
+    ) -> BBLibrary:
+        """Return a new library with the molecules of a SMILES file appended.
+
+        One molecule per line.  Blank lines and lines starting with ``#`` are
+        skipped.  Molecules that RDKit cannot parse, and lines without a
+        SMILES column, are skipped, each with a warning, and counted in the
+        INFO summary.  Files written by :meth:`ReactionPipeline.write_smi` can
+        be read back with the same ``delimiter`` and ``header`` settings.
 
         Parameters
         ----------
@@ -369,7 +432,8 @@ class BBLibrary(Mapping[str, str]):
         header : bool, default False
             The first non-blank, non-comment line is a title line to skip.
         fallback_prefix : str, default ``"mol"``
-            Prefix for generated names: ``"{prefix}_1"``, ``"{prefix}_2"``, ...
+            Prefix for generated names: ``"{prefix}_1"``, ``"{prefix}_2"``,
+            ..., skipping names already in the library.
         label : str, optional
             Label of the molecules; default the file name without ``.gz`` and
             extension (``amines.smi.gz`` -> ``"amines"``).
@@ -377,8 +441,8 @@ class BBLibrary(Mapping[str, str]):
         Returns
         -------
         BBLibrary
-            ``{canonical_smiles: name}``; when two lines give the same
-            molecule, the first name is kept.
+            A new library; a molecule already present keeps its first name
+            and label.
 
         Raises
         ------
@@ -399,7 +463,7 @@ class BBLibrary(Mapping[str, str]):
             raise FileNotFoundError(f"SMILES file not found: {path}")
         n_cols = max(smiles_column, name_column if name_column is not None else 0)
 
-        def _entries() -> Iterator[SourcedEntry]:
+        def _entries() -> Iterator[LabelledEntry]:
             skip_header = header
             with _open_text(path, "r") as fh:
                 for lineno, raw in enumerate(fh, start=1):
@@ -420,32 +484,35 @@ class BBLibrary(Mapping[str, str]):
                     if name_column is not None and name_column < len(parts):
                         name = parts[name_column]
                     mol = Chem.MolFromSmiles(smi) if smi else None
-                    yield 0, f"line {lineno}", _to_smiles(mol), name
+                    yield f"line {lineno}", _to_smiles(mol), name, lab
 
         lab = _check_label(_default_label(path) if label is None else label)
-        return cls._from_parts(*_build_library(_entries(), [(str(path), lab)], fallback_prefix))
+        library, labels = dict(self._library), dict(self._labels)
+        _merge_entries(library, labels, _entries(), str(path), fallback_prefix)
+        return self._derive(library, labels)
 
     @classmethod
-    def from_dict(cls, library: Mapping[str, str], label: str = DEFAULT_LABEL) -> BBLibrary:
+    def from_dict(
+        cls,
+        library: Mapping[str, str],
+        label: str = DEFAULT_LABEL,
+        *,
+        n_cores: int = 1,
+        progress: bool = True,
+    ) -> BBLibrary:
         """Build a library from an existing ``{smiles: name}`` mapping (copied as-is).
 
         All molecules get *label*.
         """
         lab = _check_label(label)
-        return cls._from_parts(dict(library), dict.fromkeys(library, lab))
-
-    @classmethod
-    def _from_parts(cls, library: dict[str, str], labels: dict[str, str]) -> BBLibrary:
-        obj = cls.__new__(cls)
-        obj._library = library
-        obj._labels = labels
-        return obj
+        return cls._from_parts(dict(library), dict.fromkeys(library, lab), n_cores, progress)
 
     @classmethod
     def combine(cls, *libraries: Mapping[str, str]) -> BBLibrary:
         """Join libraries in order into a new one; the inputs are left unchanged.
 
-        ``a + b`` is the same as ``BBLibrary.combine(a, b)``.  Molecules keep
+        ``a + b`` is the same as ``BBLibrary.combine(a, b)``.  The result
+        has the settings of the first :class:`BBLibrary` given.  Molecules keep
         their labels (plain mappings get ``"library"``).  A SMILES found in
         several libraries keeps its first name and label; these duplicates
         are counted in the INFO summary.  Names used by more than one
@@ -483,7 +550,10 @@ class BBLibrary(Mapping[str, str]):
             len(library),
             n_dup,
         )
-        return cls._from_parts(library, labels)
+        first = next((lib for lib in libraries if isinstance(lib, BBLibrary)), None)
+        if first is None:
+            return cls._from_parts(library, labels)
+        return cls._from_parts(library, labels, first._n_cores, first._progress)
 
     def __add__(self, other: object) -> BBLibrary:
         if not isinstance(other, Mapping):
@@ -534,7 +604,7 @@ class BBLibrary(Mapping[str, str]):
             raise ValueError(f"Unknown labels {unknown}; the library has {self.labels}")
         keep = set(labels)
         smiles = [s for s, lab in self._labels.items() if lab in keep]
-        return type(self)._from_parts(
+        return self._derive(
             {s: self._library[s] for s in smiles}, {s: self._labels[s] for s in smiles}
         )
 
@@ -602,7 +672,14 @@ class BBLibrary(Mapping[str, str]):
         return self
 
     @classmethod
-    def load(cls, path: str | Path, *, validate: bool = False) -> BBLibrary:
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        validate: bool = False,
+        n_cores: int = 1,
+        progress: bool = True,
+    ) -> BBLibrary:
         """Read a library written by :meth:`save`.
 
         Parameters
@@ -612,11 +689,13 @@ class BBLibrary(Mapping[str, str]):
         validate : bool, default False
             False reads the SMILES, names and labels exactly as saved, without RDKit,
             which is fast.  True parses every SMILES again and re-canonicalizes
-            it with the installed RDKit, as :meth:`from_smiles` does:
+            it with the installed RDKit, as :meth:`append_smiles` does:
             unparseable SMILES are dropped with a warning, molecules that now
             give the same SMILES are merged, and names are stripped.  Use it
             when the file was saved with a different RDKit version (a warning
             says so), because canonical SMILES can change between versions.
+        n_cores, progress
+            Settings of the returned library, as in the constructor.
 
         Raises
         ------
@@ -659,13 +738,14 @@ class BBLibrary(Mapping[str, str]):
                 "the file is truncated or was edited"
             )
         if validate:
-            label_index = {lab: i for i, lab in enumerate(dict.fromkeys(r[3] for r in rows))}
             entries = (
-                (label_index[lab], f"line {ln}", _to_smiles(Chem.MolFromSmiles(smi)), name)
+                (f"line {ln}", _to_smiles(Chem.MolFromSmiles(smi)), name, lab)
                 for ln, smi, name, lab in rows
             )
-            sources = [(f"{p} [{lab}]", lab) for lab in label_index]
-            return cls._from_parts(*_build_library(entries, sources, "mol"))
+            new_library: dict[str, str] = {}
+            new_labels: dict[str, str] = {}
+            _merge_entries(new_library, new_labels, entries, str(p), "mol")
+            return cls._from_parts(new_library, new_labels, n_cores, progress)
         saved_rdkit = meta.get("rdkit")
         if saved_rdkit and saved_rdkit != rdkit.__version__:
             logger.warning(
@@ -682,12 +762,16 @@ class BBLibrary(Mapping[str, str]):
                 raise ValueError(f"{p}, line {ln}: duplicate SMILES {smi!r}")
             library[smi] = name
             labels[smi] = lab
-        obj = cls._from_parts(library, labels)
+        obj = cls._from_parts(library, labels, n_cores, progress)
         logger.info("Loaded %d molecules (labels %s) from %s", len(library), obj.labels, p)
         return obj
 
     def clean(
-        self, label: str | None = None, *, n_cores: int = 1, progress: bool = True
+        self,
+        label: str | None = None,
+        *,
+        n_cores: int | None = None,
+        progress: bool | None = None,
     ) -> BBLibrary:
         """Return a new, cleaned library; this one is left unchanged.
 
@@ -705,12 +789,15 @@ class BBLibrary(Mapping[str, str]):
             merged)"``; *merged* counts molecules that cleaned to a structure
             already kept, possibly from an earlier label).  A string puts all
             molecules under this shared label, with one summary.
-        n_cores : int, default 1
-            Worker processes; ``0`` or ``-1`` means all CPUs.  The result is
-            identical for every *n_cores*.
-        progress : bool, default True
-            Show a progress bar.
+        n_cores : int, optional
+            Worker processes; ``0`` or ``-1`` means all CPUs.  Default: the
+            library's :attr:`n_cores`.  The result is identical for every
+            *n_cores*.
+        progress : bool, optional
+            Show a progress bar.  Default: the library's :attr:`progress`.
         """
+        n_cores = self._n_cores if n_cores is None else n_cores
+        progress = self._progress if progress is None else progress
         labels = (
             self._labels if label is None else dict.fromkeys(self._library, _check_label(label))
         )
@@ -764,4 +851,4 @@ class BBLibrary(Mapping[str, str]):
             logger.info(
                 "All labels: %d -> %d unique after cleaning", len(self._library), len(cleaned)
             )
-        return type(self)._from_parts(cleaned, cleaned_labels)
+        return self._derive(cleaned, cleaned_labels)

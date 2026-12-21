@@ -89,7 +89,7 @@ def test_compute_properties_unparseable_returns_blanks(caplog):
 def test_bblibrary_reads_sdf_names_fallback_and_duplicates(tmp_path):
     sdf = tmp_path / "bb.sdf"
     write_sdf(sdf, [("NCC", "A"), ("CCN", "dup"), ("c1ccccc1N", "")])
-    lib = BBLibrary(sdf)
+    lib = BBLibrary().append_sdf(sdf)
     assert lib.get_library() == {"CCN": "A", "Nc1ccccc1": "mol_1"}
     assert len(lib) == 2 and "CCN" in lib and lib["CCN"] == "A"
     assert lib.get_smiles() == ["CCN", "Nc1ccccc1"]
@@ -99,18 +99,18 @@ def test_bblibrary_reads_sdf_names_fallback_and_duplicates(tmp_path):
 def test_bblibrary_name_property(tmp_path):
     sdf = tmp_path / "bb.sdf"
     write_sdf(sdf, [("CCN", "A")])
-    assert BBLibrary(sdf, name_property="ID").get_library() == {"CCN": "id-A"}
+    assert BBLibrary().append_sdf(sdf, name_property="ID").get_library() == {"CCN": "id-A"}
 
 
 def test_bblibrary_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
-        BBLibrary(tmp_path / "missing.sdf")
+        BBLibrary().append_sdf(tmp_path / "missing.sdf")
 
 
 def test_bblibrary_clean_returns_new_library_and_keeps_original(tmp_path):
     sdf = tmp_path / "bb.sdf"
     write_sdf(sdf, [("CCN.Cl", "salt"), ("CCN", "free")])
-    lib = BBLibrary(sdf)
+    lib = BBLibrary().append_sdf(sdf)
     before = lib.get_library()
     cleaned = lib.clean("amines")
     assert isinstance(cleaned, BBLibrary) and cleaned is not lib
