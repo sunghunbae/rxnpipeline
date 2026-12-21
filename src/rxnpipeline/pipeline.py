@@ -75,6 +75,7 @@ import contextlib
 import csv
 import itertools
 import logging
+import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -86,7 +87,7 @@ from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
 from smartreact import KeyGenerator, ReactionEnumerator, ReactionResult, preprocess_smiles
 from tqdm.auto import tqdm
 
-from ._utils import _prepare_output
+from ._utils import _prepare_output, _resolve_n_cores
 from .buildingblock import BBLibrary
 from .catalog import available_reactions
 from .custom import CustomReactionEnumerator
@@ -308,6 +309,15 @@ def _resolve_reactions(
         raise ValueError("reaction_list selects no reactions")
     bundled: Literal["all"] | tuple[str, ...] = "all" if use_all else tuple(names)
     return bundled, custom
+
+
+def _key_batch_size(n_molecules: int, n_workers: int) -> int:
+    """Molecules per key-computation batch: about 50 bar updates, at most 1000.
+
+    At least 16 per worker, so each batch keeps a process pool busy (smartreact
+    classifies batches below 10 molecules serially).
+    """
+    return max(16 * n_workers, min(1000, -(-n_molecules // 50)))
 
 
 def _canonical(smiles: str, role: str) -> str:
@@ -610,7 +620,6 @@ class ReactionPipeline:
         parallel: bool | None = None,
         chunk_size: int = 1000,
         name_sep: str = "_",
-        unique: bool = True,
         progress: bool = True,
         custom_reactions: Mapping[str, str] | None = None,
     ) -> ReactionPipeline:
@@ -623,10 +632,12 @@ class ReactionPipeline:
         The same product SMILES often comes from more than one route: both
         orientations of a pair when the two libraries overlap (``A_B`` and
         ``B_A``), several reactions for one pair (e.g. ``B-H`` and
-        ``snar_amine``), or several templates of one reaction.  With
-        ``unique=True`` (default) only the first record of each product is
-        kept and the number of dropped duplicates is logged.  The library
-        always holds each product once, under the name of its first record.
+        ``snar_amine``), or several templates of one reaction.  A record is
+        kept for every route, so :meth:`write_csv` writes every reaction and
+        pair that gives a product, and the number of duplicate routes is
+        logged; chain :meth:`unique` to keep only the first record of each
+        product.  The library always holds each product once, under the name
+        of its first record.
 
         Parameters
         ----------
@@ -655,16 +666,14 @@ class ReactionPipeline:
             Pairs per enumeration chunk; bounds peak memory.
         name_sep : str
             Separator between the two reactant names in product names.
-        unique : bool, default True
-            Keep one record per unique product SMILES, the first one
-            enumerated.  False keeps one record per route, so
-            :meth:`write_csv` writes every reaction and pair that gives the
-            product.
         progress : bool, default True
-            Show a progress bar (``tqdm``; a widget in notebooks, text on
-            stderr elsewhere) with the pairs done, the rate, the time left
-            and the number of products so far.  It advances once per
-            finished chunk of *chunk_size* pairs.  False shows nothing.
+            Show progress bars (``tqdm``; a widget in notebooks, text on
+            stderr elsewhere): first for computing the functional-group keys
+            of molecules not seen before (molecules done, rate, time left),
+            then for the pairs (pairs done, rate, time left, products so
+            far).  The pair bar advances once per finished chunk of
+            *chunk_size* pairs.  False shows no bars; the INFO log still says
+            when each stage starts and ends.
         custom_reactions : Mapping[str, str], optional
             Deprecated: pass :class:`Reaction` objects or a ``{name: smarts}``
             dict in *reaction_list* instead.  Still added to *reaction_list*.
@@ -705,16 +714,8 @@ class ReactionPipeline:
             )
             return self._next(label, {}, ())
 
-        keys = self._keys
-        missing = [s for s in dict.fromkeys([*library_a, *library_b]) if s not in keys]
-        if missing:
-            keys = dict(keys)
-            with KeyGenerator(n_cores=n_cores) as keygen:
-                keys.update(preprocess_smiles(missing, keygen))
-            logger.info(
-                "Computed keys for %d new molecules (%d cached)", len(missing), len(self._keys)
-            )
-
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
         total = len(library_a) * len(library_b)
         logger.info(
             "%s: %d x %d = %s pairs (chunk_size=%d, parallel=%s)",
@@ -725,13 +726,14 @@ class ReactionPipeline:
             chunk_size,
             parallel,
         )
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        keys = self._compute_keys(
+            [*library_a, *library_b], n_cores=n_cores, progress=progress, label=label
+        )
         pairs = ((a, b) for a in library_a for b in library_b)
 
         records: list[ProductRecord] = []
         products: dict[str, str] = {}
-        n_hits = n_dup = 0
+        n_hits = n_dup = 0  # n_dup: records whose product an earlier record already gave
         # Bundled reactions run in smartreact's ReactionEnumerator, custom ones
         # in CustomReactionEnumerator; the results of each chunk are merged in
         # pair order, bundled before custom within a pair.
@@ -784,8 +786,6 @@ class ReactionPipeline:
                     for product in result.products:
                         if product in products:
                             n_dup += 1
-                            if unique:
-                                continue
                         else:
                             products[product] = name
                         records.append(
@@ -803,15 +803,55 @@ class ReactionPipeline:
                 bar.update(len(chunk))
 
         logger.info(
-            "%s: %d hits -> %d unique products, %d duplicate routes %s, %d records",
+            "%s: %d hits -> %d unique products, %d records (%d duplicate routes kept; "
+            "unique() keeps one record per product)",
             label,
             n_hits,
             len(products),
-            n_dup,
-            "dropped" if unique else "kept",
             len(records),
+            n_dup,
         )
         return self._next(label, products, tuple(records), keys)
+
+    def _compute_keys(
+        self, smiles: list[str], *, n_cores: int, progress: bool, label: str
+    ) -> dict[str, set[str]]:
+        """Cached keys plus smartreact keys for the molecules of *smiles* not seen before.
+
+        Molecules are classified in batches, so the log says when the stage
+        starts and a progress bar shows the molecules done.  One
+        :class:`~smartreact.KeyGenerator` (and its process pool) serves all
+        batches.
+        """
+        missing = [s for s in dict.fromkeys(smiles) if s not in self._keys]
+        if not missing:
+            logger.info("%s: keys of all %d molecules cached", label, len(set(smiles)))
+            return self._keys
+        logger.info(
+            "%s: computing keys for %d new molecules (%d cached, n_cores=%d)",
+            label,
+            len(missing),
+            len(self._keys),
+            n_cores,
+        )
+        keys = dict(self._keys)
+        start = time.perf_counter()
+        batch = _key_batch_size(len(missing), _resolve_n_cores(n_cores))
+        with (
+            KeyGenerator(n_cores=n_cores) as keygen,
+            tqdm(total=len(missing), desc=f"keys {label}", unit="mol", disable=not progress) as bar,
+        ):
+            for i in range(0, len(missing), batch):
+                part = missing[i : i + batch]
+                keys.update(preprocess_smiles(part, keygen))
+                bar.update(len(part))
+        logger.info(
+            "%s: computed keys for %d molecules in %.1f s",
+            label,
+            len(missing),
+            time.perf_counter() - start,
+        )
+        return keys
 
     def pipe(
         self,

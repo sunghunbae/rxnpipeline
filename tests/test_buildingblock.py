@@ -194,7 +194,6 @@ def test_gzip_output_is_reproducible_and_compressed(tmp_path):
         ({"CCN": "line\nbreak"}, "library"),
         ({"CCN": "cr\r"}, "library"),
         ({"": "empty"}, "library"),
-        ({"CCN": "a"}, "tab\tlabel"),
     ],
 )
 def test_save_rejects_unstorable_entries_and_writes_nothing(tmp_path, library):
@@ -493,6 +492,26 @@ def test_label_errors(two_sdfs):
             lib.label(bad)
         with pytest.raises(ValueError, match="non-empty"):
             lib.label("amines_A", bad)
+
+
+@pytest.mark.parametrize("bad", ["tab\tlabel", "line\nbreak", "cr\r", "\t"])
+def test_labels_with_tabs_or_line_breaks_are_rejected_when_set(two_sdfs, tmp_path, bad):
+    smi = tmp_path / "x.smi"
+    smi.write_text("CCN a\n", encoding="utf-8")
+    lib = read_all(two_sdfs)
+    before = (list(lib.items()), lib.get_labels())
+    calls = [
+        lambda: BBLibrary(progress=False).append_sdf(two_sdfs[0], label=bad),
+        lambda: BBLibrary(progress=False).append_smiles(smi, label=bad),
+        lambda: lib.append_smiles(smi, label=bad),
+        lambda: BBLibrary.from_dict({"CCN": "a"}, bad),
+        lambda: lib.label(bad),
+        lambda: lib.label("amines_A", bad),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError, match="Labels must"):
+            call()
+    assert (list(lib.items()), lib.get_labels()) == before
 
 
 def test_clean_labels_parallel_equals_serial(two_sdfs, monkeypatch):

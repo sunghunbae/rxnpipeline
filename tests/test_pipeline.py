@@ -394,32 +394,34 @@ BROMO_PYRIDINE = Chem.CanonSmiles("Brc1ccc(Cl)nc1")
 SNAR_BH_PRODUCT = Chem.CanonSmiles("CCNc1ccc(Br)cn1")  # from both B-H and snar_amine
 
 
-def test_react_unique_drops_reversed_pair_duplicates(caplog):
-    """Overlapping libraries give A_B and B_A routes to one product; only the first is kept."""
+def test_react_keeps_every_route(caplog):
+    """Overlapping libraries give A_B and B_A routes to one product; react() keeps both."""
     mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2"}
     with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
         p = ReactionPipeline(mix).react(mix, reaction_list=AMIDE)
-    assert [(r.name, canon(r.product)) for r in p.records] == [("NicOH_EtNH2", N_ETHYL_AMIDE)]
-    assert p.to_dict() == {N_ETHYL_AMIDE: "NicOH_EtNH2"}
-    assert "1 duplicate routes dropped" in caplog.text
-
-
-def test_react_unique_false_keeps_every_route():
-    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2"}
-    p = ReactionPipeline(mix).react(mix, reaction_list=AMIDE, unique=False)
     assert sorted(r.name for r in p.records) == ["EtNH2_NicOH", "NicOH_EtNH2"]
     assert {canon(r.product) for r in p.records} == {N_ETHYL_AMIDE}
     assert p.to_dict() == {N_ETHYL_AMIDE: p.records[0].name}  # library: first route's name
+    assert "2 records (1 duplicate routes kept" in caplog.text
+    assert [(r.name, canon(r.product)) for r in p.unique().records] == [
+        (p.records[0].name, N_ETHYL_AMIDE)
+    ]
 
 
-def test_react_unique_drops_same_pair_other_reaction():
+def test_react_has_no_unique_argument():
+    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2"}
+    with pytest.raises(TypeError, match="unique"):
+        ReactionPipeline(mix).react(mix, reaction_list=AMIDE, unique=True)  # type: ignore[call-arg]
+
+
+def test_unique_after_react_keeps_first_route_of_same_pair_other_reaction():
     """One pair, two reactions (B-H and snar_amine) giving the same product."""
     a, b = {canon(ETHYLAMINE): "EtNH2"}, {BROMO_PYRIDINE: "BrPy"}
-    every = ReactionPipeline(a).react(b, reaction_list=["B-H", "snar_amine"], unique=False)
+    every = ReactionPipeline(a).react(b, reaction_list=["B-H", "snar_amine"])
     routes = [r.reaction_name for r in every.records if canon(r.product) == SNAR_BH_PRODUCT]
     assert sorted(routes) == ["B-H", "snar_amine"]  # precondition: a real duplicate
 
-    p = ReactionPipeline(a).react(b, reaction_list=["B-H", "snar_amine"])
+    p = every.unique()
     products = [r.product for r in p.records]
     assert len(products) == len(set(products)) == len(p)
     assert set(products) == set(every.to_dict())
@@ -427,7 +429,7 @@ def test_react_unique_drops_same_pair_other_reaction():
     assert p.records[0] == first  # the first enumerated route is kept
 
 
-def test_react_unique_records_match_library_on_large_mix():
+def test_unique_after_react_matches_library_on_large_mix():
     mix = {
         NICOTINIC_ACID: "NicOH",
         canon(ETHYLAMINE): "EtNH2",
@@ -435,10 +437,78 @@ def test_react_unique_records_match_library_on_large_mix():
         canon("OB(O)c1ccccc1"): "PhB",
         canon("Nc1ccc(Br)cc1"): "BrAn",
     }
-    p = ReactionPipeline(mix).react(mix)
-    every = ReactionPipeline(mix).react(mix, unique=False)
+    every = ReactionPipeline(mix).react(mix)
+    p = every.unique()
     assert len(every.records) > len(p.records)
     assert {r.product: r.name for r in p.records} == p.to_dict() == every.to_dict()
+
+
+# --------------------------------------------------------------------------- #
+# key computation: start log and progress bar
+# --------------------------------------------------------------------------- #
+def test_react_logs_key_computation_start_before_it_runs(caplog, monkeypatch):
+    seen: list[str] = []
+    real = pipeline_mod.preprocess_smiles
+
+    def spy(smiles, keygen):
+        seen.append(caplog.text)  # log text at the moment keys are computed
+        return real(smiles, keygen)
+
+    monkeypatch.setattr(pipeline_mod, "preprocess_smiles", spy)
+    acids, amines = {NICOTINIC_ACID: "NicOH"}, {canon(ETHYLAMINE): "EtNH2"}
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE, progress=False)
+        assert seen and "computing keys for 2 new molecules (0 cached, n_cores=1)" in seen[0]
+        assert "1 x 1 = 1 pairs" in seen[0]  # the pair count is logged first, too
+        assert "computed keys for 2 molecules in" in caplog.text
+        caplog.clear()
+        p.react(amines, reaction_list=AMIDE, progress=False)
+    assert "computing keys for 1 new molecules (2 cached" in caplog.text  # only the product
+
+
+def test_react_logs_when_all_keys_are_cached(caplog, monkeypatch):
+    p = ReactionPipeline({NICOTINIC_ACID: "NicOH"})
+    monkeypatch.setattr(p, "_keys", {NICOTINIC_ACID: set(), canon(ETHYLAMINE): set()})
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.react({canon(ETHYLAMINE): "EtNH2"}, reaction_list=AMIDE, progress=False)
+    assert "keys of all 2 molecules cached" in caplog.text
+    assert "computing keys" not in caplog.text
+
+
+def test_key_batches_give_the_same_keys_and_advance_the_bar(monkeypatch):
+    mix = {
+        NICOTINIC_ACID: "NicOH",
+        canon(ETHYLAMINE): "EtNH2",
+        BROMO_PYRIDINE: "BrPy",
+        canon("OB(O)c1ccccc1"): "PhB",
+        canon("Nc1ccc(Br)cc1"): "BrAn",
+    }
+    whole = ReactionPipeline(mix).react(mix, progress=False)
+    updates: list[int] = []
+    real_tqdm = pipeline_mod.tqdm
+
+    def spy_tqdm(*args, **kwargs):
+        bar = real_tqdm(*args, **kwargs)
+        if kwargs.get("unit") == "mol":
+            assert kwargs["total"] == len(mix) and kwargs["desc"].startswith("keys react(")
+            update = bar.update
+            bar.update = lambda n=1: (updates.append(n), update(n))[1]
+        return bar
+
+    monkeypatch.setattr(pipeline_mod, "_key_batch_size", lambda n, w: 2)
+    monkeypatch.setattr(pipeline_mod, "tqdm", spy_tqdm)
+    batched = ReactionPipeline(mix).react(mix, progress=False)
+    assert updates == [2, 2, 1]
+    assert batched._keys == whole._keys
+    assert batched.records == whole.records
+
+
+@pytest.mark.parametrize(
+    ("n", "workers", "expected"),
+    [(1, 1, 16), (340, 1, 16), (5000, 1, 100), (10**6, 1, 1000), (100, 4, 64), (10**6, 64, 1024)],
+)
+def test_key_batch_size(n, workers, expected):
+    assert pipeline_mod._key_batch_size(n, workers) == expected
 
 
 # --------------------------------------------------------------------------- #
@@ -469,15 +539,6 @@ def test_unique_writes_one_csv_row_per_structure(tmp_path):
     d.unique().write_csv(tmp_path / "uniq.csv", properties=False)
     assert len(read_csv(tmp_path / "all.csv")) == 2
     assert [row["name"] for row in read_csv(tmp_path / "uniq.csv")] == [d.records[0].name]
-
-
-def test_unique_matches_react_unique():
-    """react(unique=False).unique() == react() (default unique=True)."""
-    mix = {NICOTINIC_ACID: "NicOH", canon(ETHYLAMINE): "EtNH2", BROMO_PYRIDINE: "BrPy"}
-    a = ReactionPipeline(mix).react(mix)
-    b = ReactionPipeline(mix).react(mix, unique=False).unique()
-    assert b.records == a.records
-    assert b.to_dict() == a.to_dict()
 
 
 def test_unique_is_noop_without_duplicates_or_records(acids, amines):
@@ -857,7 +918,7 @@ def test_find_reactions_accepts_non_canonical_smiles():
 def test_find_reactions_agrees_with_react():
     """Every product react() makes is found by find_reactions with its reaction."""
     lib = {BROMO_PYRIDINE: "BrClPy"}
-    out = ReactionPipeline(lib).react({canon(ETHYLAMINE): "EtNH2"}, unique=False)
+    out = ReactionPipeline(lib).react({canon(ETHYLAMINE): "EtNH2"})
     assert out.records
     for r in out.records:
         assert r.reaction_name in find_reactions(r.reactant_a, r.reactant_b, r.product)

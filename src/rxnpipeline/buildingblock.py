@@ -42,6 +42,8 @@ CHUNK_SIZE = 1000
 # First line of a file written by BBLibrary.save, followed by " rdkit=<version> n=<count>".
 _FORMAT_TAG = "# rxnpipeline-bblibrary v1"
 _COLUMNS = "smiles\tname\tlabel"
+# Characters the saved format cannot hold in a SMILES, name or label.
+_UNSTORABLE = "\t\r\n"
 
 #: Label of molecules whose source has no label (e.g. :meth:`BBLibrary.from_dict`).
 DEFAULT_LABEL = "library"
@@ -226,9 +228,15 @@ def _default_label(path: Path) -> str:
 
 
 def _check_label(label: object) -> str:
-    """Return *label* if it is a non-empty string, else raise ValueError."""
+    """Return *label* if it is a non-empty string without tabs or line breaks.
+
+    Otherwise raise ValueError: :meth:`BBLibrary.save` cannot store tabs or
+    line breaks, so they are refused when a label is set, not when saving.
+    """
     if not isinstance(label, str) or not label.strip():
         raise ValueError(f"Labels must be non-empty strings, got {label!r}")
+    if any(c in label for c in _UNSTORABLE):
+        raise ValueError(f"Labels must not contain tabs or line breaks, got {label!r}")
     return label
 
 
@@ -348,6 +356,8 @@ class BBLibrary(Mapping[str, str]):
         ------
         FileNotFoundError
             If *sdf_path* is not a file.
+        ValueError
+            If the label is empty or contains a tab or a line break.
         """
         path = Path(sdf_path).expanduser().resolve()
         if not path.is_file():
@@ -425,8 +435,9 @@ class BBLibrary(Mapping[str, str]):
         FileNotFoundError
             If *smi_path* is not a file.
         ValueError
-            If a column index is negative, both indices are the same, or
-            *delimiter* is an empty string.
+            If a column index is negative, both indices are the same,
+            *delimiter* is an empty string, or the label is empty or contains
+            a tab or a line break.
         """
         if smiles_column < 0 or (name_column is not None and name_column < 0):
             raise ValueError("Column indices must be >= 0")
@@ -604,8 +615,8 @@ class BBLibrary(Mapping[str, str]):
         Raises
         ------
         ValueError
-            If the new label is not a non-empty string, or the label to rename
-            is not in the library.
+            If the new label is not a non-empty string, contains a tab or a
+            line break, or the label to rename is not in the library.
         """
         if new_label is None:
             new = _check_label(label)
@@ -666,7 +677,7 @@ class BBLibrary(Mapping[str, str]):
             then.
         """
         rows = [(smi, name, self._labels[smi]) for smi, name in self._library.items()]
-        bad = [r for r in rows if not r[0] or any(c in s for s in r for c in "\t\r\n")]
+        bad = [r for r in rows if not r[0] or any(c in s for s in r for c in _UNSTORABLE)]
         if bad:
             raise ValueError(
                 f"{len(bad)} entries cannot be saved (empty SMILES, or a tab or line break "

@@ -236,7 +236,9 @@ amines.labels    # ['amines_A', 'amines_B', 'amines_C']: one label per file, fro
   header=False, label=None, fallback_prefix="mol")`: one molecule per line;
   `.gz` is decompressed on the fly.
 * `label=` sets a chosen label instead of the file name; give several files
-  the same label to group them (`label="amines"`).
+  the same label to group them (`label="amines"`). Labels must be non-empty
+  and cannot contain tabs or line breaks (`ValueError`), here and in
+  `from_dict()` and `label()`.
 * SMILES are canonical and isomeric. Records RDKit cannot parse are skipped,
   each with a warning, and counted in the INFO log summary of their file.
 * Records without a name get generated names (`mol_1`, `mol_2`, ...; change
@@ -339,8 +341,8 @@ triple bond in SMILES) or
 the header and the molecule count (a truncated file raises `ValueError`) and
 warns when the file was written with another RDKit version; then
 `load(path, validate=True)` re-canonicalizes every SMILES. `save()` refuses
-names and labels containing tabs or line breaks, creates missing parent
-folders and logs a warning for a relative output path.
+names containing tabs or line breaks (labels cannot contain them), creates
+missing parent folders and logs a warning for a relative output path.
 
 #### Other accessors
 
@@ -436,7 +438,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `react(partner, reaction_list="all", *, n_cores=1, unique=True, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps one record per product unless `unique=False`; shows a progress bar (pairs done, rate, time left, products) unless `progress=False` |
+| `react(partner, reaction_list="all", *, n_cores=1, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys of new molecules and for the pairs (done, rate, time left, products) unless `progress=False` |
 | `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
