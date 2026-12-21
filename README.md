@@ -139,58 +139,6 @@ find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", ["all", n_alk])  # ['n_alky
 
 ### Custom reactions
 
-```python
-import logging
-
-from rdkit import Chem
-from rxnpipeline import BBLibrary, ReactionPipeline
-
-logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
-
-if __name__ == "__main__":  # required in scripts when n_cores > 1
-    acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").label("acids").clean()
-    amines = BBLibrary.from_smiles("/data/bb/amines.smi").label("amines").clean()
-
-    result = (
-        ReactionPipeline(acids)
-        .react(amines, reaction_list=["amide_coupling"])  # acids x amines
-        .deprotect()   # e.g. Boc removed from the amide products
-        .unique()      # one record per deprotected structure
-        .react(amines, reaction_list=["snar_amine"], n_cores=8)
-        .deprotect()
-        .unique()
-        .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
-                name="heavy_atoms<=35")
-        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, ...
-        .write_sdf("/data/out/products.sdf")  # same columns as SD properties
-        .write_smi("/data/out/products.smi")
-    )
-    print(result)          # ReactionPipeline(n=..., records=..., steps=...)
-    print(result.history)  # ['react(amide_coupling)', 'deprotect', 'unique', ...]
-    library = result.to_dict()  # {smiles: name}
-```
-
-Product names join the reactant names, e.g. `FNic_BocPip_morpholine` for the
-product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
-
-| Method | What it does |
-| --- | --- |
-| `react(partner, reaction_list="all", *, n_cores=1, unique=True, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps one record per product unless `unique=False`; shows a progress bar (pairs done, rate, time left, products) unless `progress=False` |
-| `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
-| `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
-| `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
-| `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
-| `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
-| `write_sdf(path, *, properties=True)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
-| `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary.from_smiles()` |
-| `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
-
-The output methods return the same pipeline, so they can sit anywhere in the
-chain. Use absolute output paths; relative ones log a warning. Bundled
-reactions run in smartreact's `ReactionEnumerator`; see the
-[reaction_pipeline](notebooks/reaction_pipeline.ipynb) notebook for a
-runnable walkthrough.
-
 Custom reactions go into `reaction_list` as `Reaction(name, smarts)` objects.
 Whatever `reaction_list` holds is exactly what runs:
 
@@ -250,45 +198,6 @@ Starter recipes for reactions not in the bundled set:
 | acyl_chloride_ester | `[O;H1:1].[C:2](=[O:3])Cl>>[O:1][C:2]=[O:3]` | Alcohol + acyl chloride → ester |
 | sulfonate_ester | `[O;H1:1].[S:2](=[O:3])(=[O:4])Cl>>[O:1][S:2](=[O:3])=[O:4]` | Alcohol + sulfonyl chloride → sulfonate |
 | sufex_sulfonamide | `[NX3;H1,H2:1].[S:2](=[O:3])(=[O:4])F>>[N:1][S:2](=[O:3])=[O:4]` | Amine + sulfonyl fluoride (SuFEx) |
-
-### Deprotection
-
-Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
-that survive reaction conditions: enumerate with the protected building
-blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
-built-in RDKit `rdDeprotect` rules plus 13 custom rules. Three built-in amine
-rules are left out by default because they would also undo bonds formed by
-the enumerated reaction:
-
-* N-acetyl and N-benzoyl would cleave amides from `amide_coupling` with acetic
-  or benzoic acid; use `get_deprotections(include_n_acyl=True)` to turn them
-  back on.
-* N-para-methoxyphenyl (PMP) would strip the 4-methoxyphenyl group from
-  products of p-anisidine (e.g. `snar_amine` or Buchwald-Hartwig); use
-  `get_deprotections(include_pmp=True)` to turn it back on.
-
-```python
-from smartreact import ReactionEnumerator
-from rxnpipeline import deprotect_smiles, get_deprotections
-
-with ReactionEnumerator(n_cores=1) as enumerator:
-    results = enumerator.enumerate_pair(
-        "O=C(OC(C)(C)C)Nc1ccc(Br)nc1",  # Boc-protected amine + aryl bromide
-        "c1ccc(B(O)O)cc1",               # phenylboronic acid
-    )
-for r in results:
-    print(r.reaction_name, [deprotect_smiles(p) for p in r.products])
-
-for d in get_deprotections():
-    print(d.deprotection_class, d.abbreviation, d.full_name)
-```
-
-| Class | Custom groups |
-| --- | --- |
-| Thiol | Trt (trityl), Acm (acetamidomethyl), StBu (tert-butylthio), PMB |
-| Acid (ester) | tBu, Me, Et, Bn (skips carbamates like Boc/Cbz) |
-| Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
-| Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
 
 ### Building block library
 
@@ -437,6 +346,45 @@ folders and logs a warning for a relative output path.
 | `get_library()` | A plain `{smiles: name}` dict (a copy) |
 | `labels`, `label_counts()` | Distinct labels; `{label: count}` |
 | `repr(lib)` | `BBLibrary(n=3054, labels=['amines_A', 'amines_B'])` |
+
+### Deprotection
+
+Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
+that survive reaction conditions: enumerate with the protected building
+blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
+built-in RDKit `rdDeprotect` rules plus 13 custom rules. Three built-in amine
+rules are left out by default because they would also undo bonds formed by
+the enumerated reaction:
+
+* N-acetyl and N-benzoyl would cleave amides from `amide_coupling` with acetic
+  or benzoic acid; use `get_deprotections(include_n_acyl=True)` to turn them
+  back on.
+* N-para-methoxyphenyl (PMP) would strip the 4-methoxyphenyl group from
+  products of p-anisidine (e.g. `snar_amine` or Buchwald-Hartwig); use
+  `get_deprotections(include_pmp=True)` to turn it back on.
+
+```python
+from smartreact import ReactionEnumerator
+from rxnpipeline import deprotect_smiles, get_deprotections
+
+with ReactionEnumerator(n_cores=1) as enumerator:
+    results = enumerator.enumerate_pair(
+        "O=C(OC(C)(C)C)Nc1ccc(Br)nc1",  # Boc-protected amine + aryl bromide
+        "c1ccc(B(O)O)cc1",               # phenylboronic acid
+    )
+for r in results:
+    print(r.reaction_name, [deprotect_smiles(p) for p in r.products])
+
+for d in get_deprotections():
+    print(d.deprotection_class, d.abbreviation, d.full_name)
+```
+
+| Class | Custom groups |
+| --- | --- |
+| Thiol | Trt (trityl), Acm (acetamidomethyl), StBu (tert-butylthio), PMB |
+| Acid (ester) | tBu, Me, Et, Bn (skips carbamates like Boc/Cbz) |
+| Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
+| Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
 
 ### Multi-step pipelines
 
