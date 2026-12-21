@@ -30,18 +30,19 @@ Example
 
     if __name__ == "__main__":  # required when n_cores > 1 (spawn/forkserver)
         amines = (
-            BBLibrary()
+            BBLibrary(n_cores=8)
             .append_sdf("/data/bb/amines.sdf", name_property="ID")
             .label("amines")
             .clean()
+            .compute_keys()  # optional: stored by save(), reused by react()
         )
 
         result = (
-            ReactionPipeline({"OC(=O)c1ccc(F)nc1": "core"})
+            ReactionPipeline({"OC(=O)c1ccc(F)nc1": "core"}, n_cores=8)  # used by every step
             .react(amines, reaction_list=["amide_coupling"])
             .deprotect()
             .unique()  # one record per deprotected structure
-            .react(amines, reaction_list=["snar_amine"], n_cores=8)
+            .react(amines, reaction_list=["snar_amine"])
             .deprotect()
             .unique()
             .write_csv("/data/out/products.csv")
@@ -80,14 +81,15 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
-from smartreact import KeyGenerator, ReactionEnumerator, ReactionResult, preprocess_smiles
+from smartreact import ReactionEnumerator, ReactionResult
 from tqdm.auto import tqdm
 
-from ._utils import _prepare_output, _resolve_n_cores
+from ._keys import Keys, all_categories, compute_keys, needed_categories
+from ._utils import _map_in_order, _prepare_output, _resolve_n_cores, _task_size
 from .buildingblock import BBLibrary
 from .catalog import available_reactions
 from .custom import CustomReactionEnumerator
@@ -125,6 +127,12 @@ CSV_COLUMNS: tuple[str, ...] = (
 # Index of the first property column in a CSV_COLUMNS row.
 _FIRST_PROPERTY = len(CSV_COLUMNS) - len(PROPERTY_COLUMNS)
 
+PropertyValues = list[float | int | str]
+
+# Key cache of a pipeline: smiles -> (keys found, categories checked)
+_KeyCache = dict[str, tuple[Keys, Keys]]
+_UNCHECKED: tuple[Keys, Keys] = (frozenset(), frozenset())
+
 
 def compute_properties(smiles: str) -> list[float | int | str]:
     """Compute the :data:`PROPERTY_COLUMNS` descriptors for one SMILES.
@@ -142,10 +150,19 @@ def compute_properties(smiles: str) -> list[float | int | str]:
         a descriptor fails, a warning is logged and a list of empty strings
         is returned so the caller can still write (and count) the row.
     """
+    values, problem = _properties(smiles)
+    if problem:
+        logger.warning("%s", problem)
+    return values
+
+
+def _properties(smiles: str) -> tuple[PropertyValues, str | None]:
+    """Properties of *smiles* and a warning message if they could not be computed."""
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        logger.warning("Property calculation skipped (unparseable SMILES): %s", smiles)
-        return [""] * len(PROPERTY_COLUMNS)
+        return [""] * len(PROPERTY_COLUMNS), (
+            f"Property calculation skipped (unparseable SMILES): {smiles}"
+        )
     try:
         return [
             round(Descriptors.MolWt(mol), 2),  # type: ignore[attr-defined]
@@ -153,10 +170,46 @@ def compute_properties(smiles: str) -> list[float | int | str]:
             rdMolDescriptors.CalcNumRotatableBonds(mol),
             round(rdMolDescriptors.CalcTPSA(mol), 2),
             round(QED.qed(mol), 3),
-        ]
-    except Exception as exc:  # RDKit descriptor errors are untyped; logged, never silent
-        logger.warning("Property calculation failed for %s: %s", smiles, exc)
-        return [""] * len(PROPERTY_COLUMNS)
+        ], None
+    except Exception as exc:  # RDKit descriptor errors are untyped; reported, never silent
+        return [""] * len(PROPERTY_COLUMNS), f"Property calculation failed for {smiles}: {exc}"
+
+
+def _properties_chunk(smiles: list[str]) -> list[tuple[PropertyValues, str | None]]:
+    """Worker function: :func:`_properties` of each SMILES (warnings go back to the caller)."""
+    return [_properties(s) for s in smiles]
+
+
+def _properties_of(
+    smiles: list[str], *, n_cores: int, progress: bool, desc: str
+) -> dict[str, PropertyValues]:
+    """``{smiles: properties}`` for unique *smiles*, in a process pool when ``n_cores > 1``.
+
+    Warnings for structures whose properties fail are logged here, in the
+    calling process.
+    """
+    n_workers = _resolve_n_cores(n_cores)
+    size = _task_size(len(smiles), n_workers, max_size=2000)
+    tasks = [smiles[i : i + size] for i in range(0, len(smiles), size)]
+    out: dict[str, PropertyValues] = {}
+    start = time.perf_counter()
+    with tqdm(total=len(smiles), desc=desc, unit="mol", disable=not progress) as bar:
+        for chunk, results in zip(
+            tasks, _map_in_order(_properties_chunk, tasks, n_workers), strict=True
+        ):
+            for smi, (values, problem) in zip(chunk, results, strict=True):
+                if problem:
+                    logger.warning("%s", problem)
+                out[smi] = values
+            bar.update(len(chunk))
+    logger.info(
+        "%s: %d structures in %.1f s (n_cores=%d)",
+        desc,
+        len(smiles),
+        time.perf_counter() - start,
+        n_cores,
+    )
+    return out
 
 
 @dataclass(frozen=True)
@@ -311,13 +364,9 @@ def _resolve_reactions(
     return bundled, custom
 
 
-def _key_batch_size(n_molecules: int, n_workers: int) -> int:
-    """Molecules per key-computation batch: about 50 bar updates, at most 1000.
-
-    At least 16 per worker, so each batch keeps a process pool busy (smartreact
-    classifies batches below 10 molecules serially).
-    """
-    return max(16 * n_workers, min(1000, -(-n_molecules // 50)))
+def _stored_keys(library: Mapping[str, str]) -> dict[str, Keys]:
+    """Keys stored on a :class:`BBLibrary` (see :meth:`BBLibrary.compute_keys`), else none."""
+    return library._keys if isinstance(library, BBLibrary) else {}
 
 
 def _canonical(smiles: str, role: str) -> str:
@@ -419,6 +468,16 @@ class ReactionPipeline:
         Starting ``{smiles: name}`` molecules, e.g. a :class:`BBLibrary` or a
         plain dict.  SMILES are canonicalized; unparseable ones are dropped
         and counted in a warning.  The mapping is copied, never modified.
+    n_cores : int, default 1
+        Worker processes for every step of this pipeline and of the
+        pipelines derived from it: key generation and enumeration in
+        :meth:`react`, and properties in :meth:`write_csv` and
+        :meth:`write_sdf`.  ``0`` or ``-1`` means all CPUs.  Those methods
+        accept ``n_cores=`` to override it for one call.  Results do not
+        depend on *n_cores*.
+    progress : bool, default True
+        Show progress bars (``tqdm``) in those steps; each accepts
+        ``progress=`` to override it.
 
     Examples
     --------
@@ -442,15 +501,21 @@ class ReactionPipeline:
 
     Notes
     -----
-    :meth:`react` with ``n_cores > 1`` starts process pools.  Under the
-    ``spawn``/``forkserver`` start methods, run it from a notebook or behind
-    an ``if __name__ == "__main__":`` guard.
+    With ``n_cores > 1``, :meth:`react`, :meth:`write_csv` and
+    :meth:`write_sdf` start process pools.  Under the ``spawn``/``forkserver``
+    start methods, run them from a notebook or behind an
+    ``if __name__ == "__main__":`` guard.
     """
 
-    def __init__(self, library: Mapping[str, str]) -> None:
+    def __init__(
+        self, library: Mapping[str, str], *, n_cores: int = 1, progress: bool = True
+    ) -> None:
         if not isinstance(library, Mapping):
             raise TypeError(f"library must be a Mapping[str, str], got {type(library).__name__}")
+        stored = _stored_keys(library)
+        checked = all_categories() if stored else frozenset()
         canonical: dict[str, str] = {}
+        keys: _KeyCache = {}
         n_failed = n_dup = 0
         for smi, name in library.items():
             mol = Chem.MolFromSmiles(smi)
@@ -463,6 +528,8 @@ class ReactionPipeline:
                 n_dup += 1
                 continue
             canonical[can] = str(name)
+            if smi in stored:  # keys depend on the structure only
+                keys[can] = (stored[smi], checked)
         if n_failed or n_dup:
             logger.warning(
                 "Input library: %d unparseable, %d duplicate SMILES dropped", n_failed, n_dup
@@ -470,7 +537,19 @@ class ReactionPipeline:
         self._library: dict[str, str] = canonical
         self._records: tuple[ProductRecord, ...] = ()
         self._history: tuple[str, ...] = ()
-        self._keys: dict[str, set[str]] = {}
+        self._keys: _KeyCache = keys
+        self._n_cores = n_cores
+        self._progress = progress
+
+    @property
+    def n_cores(self) -> int:
+        """Default worker processes of :meth:`react`, :meth:`write_csv` and :meth:`write_sdf`."""
+        return self._n_cores
+
+    @property
+    def progress(self) -> bool:
+        """Whether progress bars are shown by default."""
+        return self._progress
 
     # ------------------------------------------------------------------ #
     # internals
@@ -480,7 +559,7 @@ class ReactionPipeline:
         step: str,
         library: dict[str, str],
         records: tuple[ProductRecord, ...] | None = None,
-        keys: dict[str, set[str]] | None = None,
+        keys: _KeyCache | None = None,
     ) -> ReactionPipeline:
         """Return a new pipeline holding *library* with *step* appended to the history.
 
@@ -495,6 +574,8 @@ class ReactionPipeline:
         new._records = records
         new._history = (*self._history, step)
         new._keys = self._keys if keys is None else keys
+        new._n_cores = self._n_cores
+        new._progress = self._progress
         logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
         return new
 
@@ -616,11 +697,11 @@ class ReactionPipeline:
         partner: Mapping[str, str],
         reaction_list: str | Reaction | Iterable[str | Reaction] | Mapping[str, str] = "all",
         *,
-        n_cores: int = 1,
+        n_cores: int | None = None,
         parallel: bool | None = None,
         chunk_size: int = 1000,
         name_sep: str = "_",
-        progress: bool = True,
+        progress: bool | None = None,
         custom_reactions: Mapping[str, str] | None = None,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
@@ -644,7 +725,8 @@ class ReactionPipeline:
         partner : Mapping[str, str]
             ``{smiles: name}`` of the second reactant (e.g. a cleaned
             :class:`BBLibrary`).  SMILES are used as given, so they should
-            be canonical.
+            be canonical.  Keys stored on a :class:`BBLibrary` (see
+            :meth:`BBLibrary.compute_keys`) are used instead of computing them.
         reaction_list : str, Reaction, iterable of str/Reaction, or Mapping
             Exactly the reactions to run:
 
@@ -657,18 +739,19 @@ class ReactionPipeline:
 
             Unknown names raise ``ValueError`` (see
             :func:`~rxnpipeline.available_reactions`).
-        n_cores : int
+        n_cores : int, optional
             Worker processes for key generation and enumeration; ``0`` or
-            ``-1`` uses all CPUs.  Default 1 (no process pool).
+            ``-1`` uses all CPUs.  Default: the pipeline's :attr:`n_cores`.
         parallel : bool, optional
             Use the process pool for enumeration.  Default: ``n_cores != 1``.
         chunk_size : int
             Pairs per enumeration chunk; bounds peak memory.
         name_sep : str
             Separator between the two reactant names in product names.
-        progress : bool, default True
-            Show progress bars (``tqdm``; a widget in notebooks, text on
-            stderr elsewhere): first for computing the functional-group keys
+        progress : bool, optional
+            Default: the pipeline's :attr:`progress`.  Show progress bars
+            (``tqdm``; a widget in notebooks, text on stderr elsewhere):
+            first for computing the functional-group keys
             of molecules not seen before (molecules done, rate, time left),
             then for the pairs (pairs done, rate, time left, products so
             far).  The pair bar advances once per finished chunk of
@@ -681,11 +764,15 @@ class ReactionPipeline:
         Notes
         -----
         Products are compared by the SMILES the enumerator returns, which
-        are canonical.  Functional-group keys are computed once per unique
-        SMILES and cached on the pipeline, so a partner library reused in
-        later steps is not classified again.  Pairs are generated lazily.
-        Custom reactions bypass the template index and are tried on every
-        pair (see :class:`Reaction`).
+        are canonical.  Bundled templates are looked up by the
+        functional-group keys of both reactants.  Only the key rules that
+        the selected reactions' templates use are checked (44 of 406 for
+        ``amide_coupling``, 228 for ``"all"``), and the keys are cached on
+        the pipeline with the rules checked, so a partner library reused in
+        later steps is only checked for rules it has not been checked for.
+        A step with only custom reactions computes no keys: custom
+        reactions bypass the template index and are tried on every pair
+        (see :class:`Reaction`).  Pairs are generated lazily.
         """
         if custom_reactions is not None:
             warnings.warn(
@@ -704,6 +791,8 @@ class ReactionPipeline:
         if custom:
             parts.append(f"custom: {', '.join(custom)}")
         label = f"react({'; '.join(p for p in parts if p)})"
+        n_cores = self._n_cores if n_cores is None else n_cores
+        progress = self._progress if progress is None else progress
         library_a = self._library
         library_b = dict(partner)
         if parallel is None:
@@ -726,9 +815,22 @@ class ReactionPipeline:
             chunk_size,
             parallel,
         )
-        keys = self._compute_keys(
-            [*library_a, *library_b], n_cores=n_cores, progress=progress, label=label
-        )
+        keys = self._keys
+        precomputed: dict[str, set[str]] = {}
+        if bundled:
+            keys = self._compute_keys(
+                [*library_a, *library_b],
+                needed_categories(bundled),
+                stored=_stored_keys(partner),
+                n_cores=n_cores,
+                progress=progress,
+                label=label,
+            )
+            # frozensets work like sets for smartreact, which only reads them
+            precomputed = cast(
+                "dict[str, set[str]]",
+                {s: keys[s][0] for s in itertools.chain(library_a, library_b)},
+            )
         pairs = ((a, b) for a in library_a for b in library_b)
 
         records: list[ProductRecord] = []
@@ -767,7 +869,7 @@ class ReactionPipeline:
                             pairs=chunk,
                             parallel=parallel,
                             clean_smiles=False,
-                            precomputed_keys=keys,
+                            precomputed_keys=precomputed,
                             chunk_size=len(chunk),
                             sort_reactants=False,
                         )
@@ -814,44 +916,71 @@ class ReactionPipeline:
         return self._next(label, products, tuple(records), keys)
 
     def _compute_keys(
-        self, smiles: list[str], *, n_cores: int, progress: bool, label: str
-    ) -> dict[str, set[str]]:
-        """Cached keys plus smartreact keys for the molecules of *smiles* not seen before.
+        self,
+        smiles: list[str],
+        needed: Keys,
+        *,
+        stored: Mapping[str, Keys],
+        n_cores: int,
+        progress: bool,
+        label: str,
+    ) -> _KeyCache:
+        """The key cache, extended so every molecule of *smiles* is checked for *needed*.
 
-        Molecules are classified in batches, so the log says when the stage
-        starts and a progress bar shows the molecules done.  One
-        :class:`~smartreact.KeyGenerator` (and its process pool) serves all
-        batches.
+        A molecule is only checked for the categories it has not been checked
+        for yet.  Molecules in *stored* (all-rule keys of a
+        :class:`BBLibrary`) take those keys instead.  The log says when the
+        stage starts and a progress bar shows the molecules done.
         """
-        missing = [s for s in dict.fromkeys(smiles) if s not in self._keys]
-        if not missing:
-            logger.info("%s: keys of all %d molecules cached", label, len(set(smiles)))
-            return self._keys
+        cache = self._keys
+        new: _KeyCache | None = None
+        groups: dict[Keys, list[str]] = {}  # categories still to check -> molecules
+        n_unique = n_stored = 0
+        for s in dict.fromkeys(smiles):
+            n_unique += 1
+            checked = cache.get(s, _UNCHECKED)[1]
+            if needed <= checked:
+                continue
+            if s in stored:
+                if new is None:
+                    new = dict(cache)
+                new[s] = (stored[s], all_categories())
+                n_stored += 1
+                continue
+            groups.setdefault(needed - checked, []).append(s)
+        if n_stored:
+            logger.info("%s: keys of %d molecules taken from the BBLibrary", label, n_stored)
+        n_missing = sum(len(g) for g in groups.values())
+        if not n_missing:
+            logger.info("%s: keys of all %d molecules available", label, n_unique)
+            return cache if new is None else new
         logger.info(
-            "%s: computing keys for %d new molecules (%d cached, n_cores=%d)",
+            "%s: computing keys for %d molecules (%d available; %d of %d key rules, n_cores=%d)",
             label,
-            len(missing),
-            len(self._keys),
+            n_missing,
+            n_unique - n_missing,
+            len(needed),
+            len(all_categories()),
             n_cores,
         )
-        keys = dict(self._keys)
+        new = dict(cache) if new is None else new
+        shared: dict[Keys, Keys] = {}  # one frozenset object per distinct checked set
         start = time.perf_counter()
-        batch = _key_batch_size(len(missing), _resolve_n_cores(n_cores))
-        with (
-            KeyGenerator(n_cores=n_cores) as keygen,
-            tqdm(total=len(missing), desc=f"keys {label}", unit="mol", disable=not progress) as bar,
-        ):
-            for i in range(0, len(missing), batch):
-                part = missing[i : i + batch]
-                keys.update(preprocess_smiles(part, keygen))
-                bar.update(len(part))
+        for todo, group in groups.items():
+            found = compute_keys(
+                group, todo, n_cores=n_cores, progress=progress, desc=f"keys {label}"
+            )
+            for s, k in zip(group, found, strict=True):
+                old_keys, old_checked = cache.get(s, _UNCHECKED)
+                checked = old_checked | todo
+                new[s] = (old_keys | k, shared.setdefault(checked, checked))
         logger.info(
             "%s: computed keys for %d molecules in %.1f s",
             label,
-            len(missing),
+            n_missing,
             time.perf_counter() - start,
         )
-        return keys
+        return new
 
     def pipe(
         self,
@@ -881,7 +1010,14 @@ class ReactionPipeline:
     # ------------------------------------------------------------------ #
     # output (return self, so they can sit anywhere in the chain)
     # ------------------------------------------------------------------ #
-    def write_csv(self, path: str | Path, *, properties: bool = True) -> ReactionPipeline:
+    def write_csv(
+        self,
+        path: str | Path,
+        *,
+        properties: bool = True,
+        n_cores: int | None = None,
+        progress: bool | None = None,
+    ) -> ReactionPipeline:
         """Write one row per product record (or per molecule) to a CSV file.
 
         Columns are :data:`CSV_COLUMNS`.  After a :meth:`react` step there is
@@ -897,7 +1033,14 @@ class ReactionPipeline:
             and an existing file is overwritten.
         properties : bool
             Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
-            structure.  If False those columns are left empty.
+            structure, once per structure.  If False those columns are left
+            empty.
+        n_cores : int, optional
+            Worker processes for the properties.  Default: the pipeline's
+            :attr:`n_cores`.  The file is identical for every *n_cores*.
+        progress : bool, optional
+            Show a progress bar for the properties.  Default: the
+            pipeline's :attr:`progress`.
 
         Returns
         -------
@@ -906,10 +1049,11 @@ class ReactionPipeline:
         """
         out = _prepare_output(path)
         n_rows = n_prop_failed = 0
+        rows = self._output_rows(properties, n_cores, progress, "write_csv properties")
         with out.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
             writer.writerow(CSV_COLUMNS)
-            for _record, values in self._output_rows(properties):
+            for _record, values in rows:
                 writer.writerow(values)
                 n_rows += 1
                 n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
@@ -918,7 +1062,14 @@ class ReactionPipeline:
         logger.info("write_csv: %d rows -> %s", n_rows, out)
         return self
 
-    def write_sdf(self, path: str | Path, *, properties: bool = True) -> ReactionPipeline:
+    def write_sdf(
+        self,
+        path: str | Path,
+        *,
+        properties: bool = True,
+        n_cores: int | None = None,
+        progress: bool | None = None,
+    ) -> ReactionPipeline:
         """Write one SDF record per product record (or per molecule).
 
         The records are the same as the rows of :meth:`write_csv`.  Each
@@ -936,6 +1087,8 @@ class ReactionPipeline:
         properties : bool
             Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
             structure.  If False those properties are left empty.
+        n_cores, progress : optional
+            As in :meth:`write_csv`.
 
         Returns
         -------
@@ -951,9 +1104,10 @@ class ReactionPipeline:
         out = _prepare_output(path)
         n_rows = n_prop_failed = n_bad_mol = 0
         mol_cache: dict[str, Chem.Mol | None] = {}
+        rows = self._output_rows(properties, n_cores, progress, "write_sdf properties")
         with Chem.SDWriter(str(out)) as writer:
             writer.SetProps(list(CSV_COLUMNS))  # only these SD properties, in this order
-            for r, values in self._output_rows(properties):
+            for r, values in rows:
                 if r.final not in mol_cache:
                     mol_cache[r.final] = Chem.MolFromSmiles(r.final)
                 cached = mol_cache[r.final]
@@ -981,25 +1135,29 @@ class ReactionPipeline:
         return self
 
     def _output_rows(
-        self, properties: bool
-    ) -> Iterator[tuple[ProductRecord, list[float | int | str]]]:
+        self, properties: bool, n_cores: int | None, progress: bool | None, desc: str
+    ) -> Iterator[tuple[ProductRecord, PropertyValues]]:
         """Yield ``(record, values)`` with *values* in :data:`CSV_COLUMNS` order.
 
         After a :meth:`react` step there is one row per :class:`ProductRecord`;
         before any reaction, one row per library molecule.  Properties are
-        computed once per final structure.
+        computed first, once per final structure (in a process pool when
+        ``n_cores > 1``).
         """
-        rows: Iterable[ProductRecord] = self._records or [
+        rows: tuple[ProductRecord, ...] | list[ProductRecord] = self._records or [
             ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
         ]
-        blank: list[float | int | str] = [""] * len(PROPERTY_COLUMNS)
-        prop_cache: dict[str, list[float | int | str]] = {}
+        blank: PropertyValues = [""] * len(PROPERTY_COLUMNS)
+        props_by: dict[str, PropertyValues] = {}
+        if properties:
+            props_by = _properties_of(
+                list(dict.fromkeys(r.final for r in rows)),
+                n_cores=self._n_cores if n_cores is None else n_cores,
+                progress=self._progress if progress is None else progress,
+                desc=desc,
+            )
         for r in rows:
-            props = blank
-            if properties:
-                if r.final not in prop_cache:
-                    prop_cache[r.final] = compute_properties(r.final)
-                props = prop_cache[r.final]
+            props = props_by.get(r.final, blank)
             yield (
                 r,
                 [

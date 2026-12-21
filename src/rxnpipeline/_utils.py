@@ -43,6 +43,11 @@ def _resolve_n_cores(n_cores: int) -> int:
     return (os.cpu_count() or 1) if n_cores in (0, -1) else max(1, int(n_cores))
 
 
+def _task_size(n_items: int, n_workers: int, max_size: int = 500) -> int:
+    """Items per task: about 50 progress-bar updates and 4 tasks per worker, at most *max_size*."""
+    return max(1, min(max_size, -(-n_items // max(50, 4 * n_workers))))
+
+
 @contextmanager
 def _process_pool(n_workers: int) -> Iterator[ProcessPoolExecutor]:
     """A process pool that is always shut down, cancelling pending tasks on error.

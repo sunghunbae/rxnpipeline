@@ -8,8 +8,10 @@ import pytest
 from rdkit import Chem
 from smartreact import ReactionEnumerator
 
+import rxnpipeline._keys as keys_mod
 import rxnpipeline.pipeline as pipeline_mod
 from rxnpipeline import deprotect_smiles
+from rxnpipeline._utils import _task_size
 from rxnpipeline.pipeline import (
     CSV_COLUMNS,
     PROPERTY_COLUMNS,
@@ -268,21 +270,126 @@ def test_react_matches_direct_enumerator(acids, amines):
     assert got == expected and got
 
 
+def spy_compute_keys(monkeypatch) -> list[tuple[list[str], frozenset[str], dict]]:
+    """Record (smiles, categories, options) of every key computation of the pipeline."""
+    calls: list[tuple[list[str], frozenset[str], dict]] = []
+    real = pipeline_mod.compute_keys
+
+    def spy(smiles, categories, **kwargs):
+        calls.append((list(smiles), frozenset(categories), kwargs))
+        return real(smiles, categories, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "compute_keys", spy)
+    return calls
+
+
 def test_react_caches_keys_between_steps(acids, amines, monkeypatch):
-    calls: list[list[str]] = []
-    real = pipeline_mod.preprocess_smiles
-
-    def spy(smiles, keygen, *args, **kwargs):
-        calls.append(list(smiles))
-        return real(smiles, keygen, *args, **kwargs)
-
-    monkeypatch.setattr(pipeline_mod, "preprocess_smiles", spy)
+    calls = spy_compute_keys(monkeypatch)
     p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
     p1.react(amines, reaction_list=AMIDE)
-    assert set(calls[0]) == set(acids) | set(amines)
+    assert set(calls[0][0]) == set(acids) | set(amines)
     # second step only classifies the new products; amines are cached
-    assert set(calls[1]) == set(p1.to_dict())
-    assert not set(calls[1]) & set(amines)
+    assert set(calls[1][0]) == set(p1.to_dict())
+    assert not set(calls[1][0]) & set(amines)
+
+
+def test_react_checks_only_the_rules_the_reactions_need(acids, amines, monkeypatch):
+    calls = spy_compute_keys(monkeypatch)
+    amide = keys_mod.needed_categories(AMIDE)
+    snar = keys_mod.needed_categories(["snar_amine"])
+    assert 0 < len(amide) < len(keys_mod.all_categories())
+    p1 = ReactionPipeline(acids).react(amines, reaction_list=AMIDE)
+    assert calls[0][1] == amide
+    # same partner, other reaction: only the categories not checked yet
+    p1.react(amines, reaction_list=["snar_amine"])
+    by_categories = {c: set(s) for s, c, _ in calls[1:]}
+    assert by_categories[snar - amide] == set(amines)
+    assert by_categories[snar] == set(p1.to_dict())
+    # cached categories grow; keys are the full keys restricted to them
+    all_keys = keys_mod.compute_keys(list(amines), keys_mod.all_categories(), progress=False)
+    full = dict(zip(amines, all_keys, strict=True))
+    step2 = p1.react(amines, reaction_list=["snar_amine"])
+    for smi in amines:
+        keys, checked = step2._keys[smi]
+        assert checked == amide | snar and keys == full[smi] & checked
+
+
+def test_restricted_keys_give_the_same_records_as_all_rules(monkeypatch):
+    mix = {
+        NICOTINIC_ACID: "NicOH",
+        canon(ETHYLAMINE): "EtNH2",
+        BROMO_PYRIDINE: "BrPy",
+        canon("OB(O)c1ccccc1"): "PhB",
+        canon("Nc1ccc(Br)cc1"): "BrAn",
+        BOC_PIPERAZINE: "BocPip",
+    }
+    for reactions in ("all", AMIDE, ["snar_amine", "suzuki"]):
+        restricted = ReactionPipeline(mix).react(mix, reaction_list=reactions, progress=False)
+        with monkeypatch.context() as m:
+            m.setattr(pipeline_mod, "needed_categories", lambda _b: keys_mod.all_categories())
+            full = ReactionPipeline(mix).react(mix, reaction_list=reactions, progress=False)
+        assert restricted.records == full.records and restricted.records
+
+
+def test_custom_only_react_computes_no_keys(monkeypatch):
+    calls = spy_compute_keys(monkeypatch)
+    n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+    p = ReactionPipeline({canon(ETHYLAMINE): "EtNH2"}).react(
+        {canon("BrCc1ccccc1"): "BnBr"}, reaction_list=n_alk, progress=False
+    )
+    assert p.to_dict() == {canon("CCNCc1ccccc1"): "EtNH2_BnBr"}
+    assert calls == [] and p._keys == {}
+
+
+def test_react_uses_keys_stored_on_a_bblibrary(acids, amines, monkeypatch, caplog):
+    lib = BBLibrary.from_dict(amines).compute_keys(progress=False)
+    calls = spy_compute_keys(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        stored = ReactionPipeline(acids).react(lib, reaction_list=AMIDE, progress=False)
+    assert [set(c[0]) for c in calls] == [set(acids)]  # the amines are not classified
+    assert "keys of 2 molecules taken from the BBLibrary" in caplog.text
+    plain = ReactionPipeline(acids).react(amines, reaction_list=AMIDE, progress=False)
+    assert stored.records == plain.records
+    # also as the starting library
+    calls.clear()
+    ReactionPipeline(lib).react(acids, reaction_list=AMIDE, progress=False)
+    assert [set(c[0]) for c in calls] == [set(acids)]
+
+
+def test_pipeline_settings_are_shared_by_every_step(acids, amines, monkeypatch, tmp_path):
+    calls = spy_compute_keys(monkeypatch)
+    used: list[tuple[int, bool]] = []
+    real = pipeline_mod._properties_of
+
+    def spy_props(smiles, *, n_cores, progress, desc):
+        used.append((n_cores, progress))
+        return real(smiles, n_cores=1, progress=False, desc=desc)
+
+    monkeypatch.setattr(pipeline_mod, "_properties_of", spy_props)
+    p = ReactionPipeline(acids, n_cores=3, progress=False)
+    assert (p.n_cores, p.progress) == (3, False)
+    step = p.react(amines, reaction_list=AMIDE, n_cores=1).deprotect().unique()
+    assert (step.n_cores, step.progress) == (3, False)
+    assert calls[0][2]["n_cores"] == 1 and calls[0][2]["progress"] is False  # override
+    step.react(amines, reaction_list=AMIDE)
+    assert calls[-1][2]["n_cores"] == 3
+    step.write_csv(tmp_path / "a.csv").write_sdf(tmp_path / "a.sdf", n_cores=2, progress=True)
+    assert used == [(3, False), (2, True)]
+    assert (ReactionPipeline(acids).n_cores, ReactionPipeline(acids).progress) == (1, True)
+
+
+def test_parallel_properties_write_identical_files(acids, amines, tmp_path, caplog):
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    p.write_csv(tmp_path / "serial.csv").write_sdf(tmp_path / "serial.sdf")
+    p.write_csv(tmp_path / "par.csv", n_cores=2).write_sdf(tmp_path / "par.sdf", n_cores=2)
+    assert (tmp_path / "serial.csv").read_bytes() == (tmp_path / "par.csv").read_bytes()
+    assert (tmp_path / "serial.sdf").read_bytes() == (tmp_path / "par.sdf").read_bytes()
+    # a structure whose properties fail is reported by the calling process
+    bad = p._next("bad", {"C1CC": "broken"}, ())
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        bad.write_csv(tmp_path / "bad.csv", n_cores=2)
+    assert "Property calculation skipped (unparseable SMILES): C1CC" in caplog.text
+    assert "properties missing for 1 of 1 rows" in caplog.text
 
 
 def test_react_progress_bar_counts_all_pairs(capsys):
@@ -448,30 +555,35 @@ def test_unique_after_react_matches_library_on_large_mix():
 # --------------------------------------------------------------------------- #
 def test_react_logs_key_computation_start_before_it_runs(caplog, monkeypatch):
     seen: list[str] = []
-    real = pipeline_mod.preprocess_smiles
+    real = pipeline_mod.compute_keys
 
-    def spy(smiles, keygen):
+    def spy(smiles, categories, **kwargs):
         seen.append(caplog.text)  # log text at the moment keys are computed
-        return real(smiles, keygen)
+        return real(smiles, categories, **kwargs)
 
-    monkeypatch.setattr(pipeline_mod, "preprocess_smiles", spy)
+    monkeypatch.setattr(pipeline_mod, "compute_keys", spy)
     acids, amines = {NICOTINIC_ACID: "NicOH"}, {canon(ETHYLAMINE): "EtNH2"}
+    n_amide, n_all = len(keys_mod.needed_categories(AMIDE)), len(keys_mod.all_categories())
     with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
         p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE, progress=False)
-        assert seen and "computing keys for 2 new molecules (0 cached, n_cores=1)" in seen[0]
+        assert seen and (
+            f"computing keys for 2 molecules (0 available; {n_amide} of {n_all} key rules, "
+            "n_cores=1)" in seen[0]
+        )
         assert "1 x 1 = 1 pairs" in seen[0]  # the pair count is logged first, too
         assert "computed keys for 2 molecules in" in caplog.text
         caplog.clear()
         p.react(amines, reaction_list=AMIDE, progress=False)
-    assert "computing keys for 1 new molecules (2 cached" in caplog.text  # only the product
+    assert "computing keys for 1 molecules (1 available" in caplog.text  # only the product
 
 
 def test_react_logs_when_all_keys_are_cached(caplog, monkeypatch):
     p = ReactionPipeline({NICOTINIC_ACID: "NicOH"})
-    monkeypatch.setattr(p, "_keys", {NICOTINIC_ACID: set(), canon(ETHYLAMINE): set()})
+    everything = (frozenset(), keys_mod.all_categories())
+    monkeypatch.setattr(p, "_keys", {NICOTINIC_ACID: everything, canon(ETHYLAMINE): everything})
     with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
         p.react({canon(ETHYLAMINE): "EtNH2"}, reaction_list=AMIDE, progress=False)
-    assert "keys of all 2 molecules cached" in caplog.text
+    assert "keys of all 2 molecules available" in caplog.text
     assert "computing keys" not in caplog.text
 
 
@@ -485,7 +597,7 @@ def test_key_batches_give_the_same_keys_and_advance_the_bar(monkeypatch):
     }
     whole = ReactionPipeline(mix).react(mix, progress=False)
     updates: list[int] = []
-    real_tqdm = pipeline_mod.tqdm
+    real_tqdm = keys_mod.tqdm
 
     def spy_tqdm(*args, **kwargs):
         bar = real_tqdm(*args, **kwargs)
@@ -495,20 +607,23 @@ def test_key_batches_give_the_same_keys_and_advance_the_bar(monkeypatch):
             bar.update = lambda n=1: (updates.append(n), update(n))[1]
         return bar
 
-    monkeypatch.setattr(pipeline_mod, "_key_batch_size", lambda n, w: 2)
-    monkeypatch.setattr(pipeline_mod, "tqdm", spy_tqdm)
+    monkeypatch.setattr(keys_mod, "_task_size", lambda n, w: 2)
+    monkeypatch.setattr(keys_mod, "tqdm", spy_tqdm)
     batched = ReactionPipeline(mix).react(mix, progress=False)
     assert updates == [2, 2, 1]
     assert batched._keys == whole._keys
     assert batched.records == whole.records
+    # a process pool gives the same keys
+    pooled = ReactionPipeline(mix, n_cores=2).react(mix, progress=False)
+    assert pooled._keys == whole._keys and pooled.records == whole.records
 
 
 @pytest.mark.parametrize(
     ("n", "workers", "expected"),
-    [(1, 1, 16), (340, 1, 16), (5000, 1, 100), (10**6, 1, 1000), (100, 4, 64), (10**6, 64, 1024)],
+    [(1, 1, 1), (340, 1, 7), (5000, 1, 100), (10**6, 1, 500), (100, 4, 2), (10**6, 64, 500)],
 )
-def test_key_batch_size(n, workers, expected):
-    assert pipeline_mod._key_batch_size(n, workers) == expected
+def test_task_size(n, workers, expected):
+    assert _task_size(n, workers) == expected
 
 
 # --------------------------------------------------------------------------- #

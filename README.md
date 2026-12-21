@@ -84,8 +84,7 @@ Thierry Kogej) and calls only its public API:
 | smartreact API | Used for |
 | --- | --- |
 | `ReactionEnumerator`, `ReactionResult` | Bundled reactions in `ReactionPipeline.react()` and the result type of `CustomReactionEnumerator` |
-| `load_templates`, `load_rules` | The reaction catalogue (`available_reactions()`, `print_reactions()`) |
-| `KeyGenerator`, `preprocess_smiles` | smartreact's functional-group keys of the library molecules, computed once and reused across `react()` steps |
+| `load_templates`, `load_rules` | The reaction catalogue (`available_reactions()`, `print_reactions()`) and the functional-group key rules: `react()` checks each molecule only against the rules the selected reactions' templates use, caches the keys across steps, and `BBLibrary.compute_keys()` stores all-rule keys that `save()` writes |
 | `smartreact.cleaning.clean_smiles` | `BBLibrary.clean()` |
 
 * **Version.** `pyproject.toml` pins smartreact to upstream commit
@@ -294,12 +293,12 @@ from an earlier label.
 
 #### Large libraries: parallel runs and progress
 
-`append_sdf()` and `.clean()` use the library's `n_cores` (`0` or `-1` = all
+`append_sdf()`, `.clean()` and `.compute_keys()` use the library's `n_cores` (`0` or `-1` = all
 CPUs) and show a progress bar (a widget in notebooks, text on stderr
 otherwise) unless `progress=False`. Both settings are given once to
 `BBLibrary(...)` (or `from_dict()` / `load()`) and kept by every library
-derived from it; `.clean(n_cores=..., progress=...)` overrides them for one
-call. The result does not depend on `n_cores`. SDF workers read their own
+derived from it; `.clean(n_cores=..., progress=...)` and
+`.compute_keys(n_cores=..., progress=...)` override them for one call. The result does not depend on `n_cores`. SDF workers read their own
 byte range of the file, so no molecule data is sent to them. In scripts, put
 parallel code under `if __name__ == "__main__":` (see
 [Parallel runs](#parallel-runs-and-the-spawn-start-method)):
@@ -316,30 +315,46 @@ if __name__ == "__main__":
 
 #### Saving and loading
 
-A large SDF only has to be read and cleaned once:
+A large SDF only has to be read, cleaned and classified once:
 
 ```python
-amines.save("/data/bb/amines_clean.smi.gz")         # labels included
+amines.compute_keys().save("/data/bb/amines_clean.smi.gz")  # labels and keys included
 
-# later, in another session
+# later, in another session: no cleaning and no key computation for the amines
 amines = BBLibrary.load("/data/bb/amines_clean.smi.gz", n_cores=8)
 ```
+
+`compute_keys()` is optional. It stores smartreact's functional-group keys
+of every molecule, computed with all key rules, so `react()` uses them instead
+of classifying the library again. Libraries derived from it keep the keys of
+the SMILES they keep; `has_keys` and `get_keys()` show them. With keys the
+file is format `v2`: the first line adds a fingerprint of smartreact's key
+rules (`keys=c526c4a457a7`) and a fourth `keys` column holds comma-separated
+keys (`-` for none). `load()` drops stored keys with a warning when the rules
+have changed since saving.
 
 The saved file is tab-separated text, gzip-compressed when the path ends in
 `.gz` (about 10x smaller than plain text and far smaller than the SDF):
 
 ```text
-# rxnpipeline-bblibrary v1 rdkit=2026.09.3 n=3054
-smiles	name	label
-Nc1ccccc1N	Z0000000	amines_A
+# rxnpipeline-bblibrary v2 rdkit=2026.09.3 keys=c526c4a457a7 n=3054
+smiles	name	label	keys
+C1CNCCN1	Z0000000	amines_A	Amine_CyclicSecondary_SaturatedAliphatic-SaturatedAliphatic
+NCC1CC1	Z0000001	amines_A	Amine_Primary_SaturatedAliphatic
 ```
+
+Without stored keys `save()` writes format `v1`: the same header without
+`keys=` and only the `smiles`, `name` and `label` columns. Both formats load.
+An empty `keys` field means the molecule's keys were not computed (e.g. it was
+added after `compute_keys()`); calling `compute_keys()` again fills in only
+those.
 
 It can be read without rxnpipeline, e.g. with
 `pandas.read_csv(path, sep="\t", skiprows=1)` (not `comment="#"`: `#` is a
 triple bond in SMILES) or
 `BBLibrary().append_smiles(path, delimiter="\t", header=True)`. `load()` checks
-the header and the molecule count (a truncated file raises `ValueError`) and
-warns when the file was written with another RDKit version; then
+the header, the molecule count (a truncated file raises `ValueError`) and the
+stored key names, and warns when the file was written with another RDKit version; then
 `load(path, validate=True)` re-canonicalizes every SMILES. `save()` refuses
 names containing tabs or line breaks (labels cannot contain them), creates
 missing parent folders and logs a warning for a relative output path.
@@ -351,6 +366,8 @@ missing parent folders and logs a warning for a relative output path.
 | `get_smiles()`, `get_names()`, `get_labels()` | Lists in insertion order |
 | `get_library()` | A plain `{smiles: name}` dict (a copy) |
 | `labels`, `label_counts()` | Distinct labels; `{label: count}` |
+| `compute_keys(*, n_cores=None, progress=None)` | A new library with smartreact's functional-group keys of every molecule (only missing keys are computed) |
+| `has_keys`, `get_keys()` | Whether every molecule has stored keys; `{smiles: [keys]}` of those that do |
 | `repr(lib)` | `BBLibrary(n=3054, labels=['amines_A', 'amines_B'])` |
 
 ### Deprotection
@@ -415,11 +432,11 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
     amines = BBLibrary().append_smiles("/data/bb/amines.smi").label("amines").clean()
 
     result = (
-        ReactionPipeline(acids)
+        ReactionPipeline(acids, n_cores=8)  # 8 workers for every step below
         .react(amines, reaction_list=["amide_coupling"])  # acids x amines
         .deprotect()   # e.g. Boc removed from the amide products
         .unique()      # one record per deprotected structure
-        .react(amines, reaction_list=["snar_amine"], n_cores=8)
+        .react(amines, reaction_list=["snar_amine"])
         .deprotect()
         .unique()
         .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
@@ -438,19 +455,30 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `react(partner, reaction_list="all", *, n_cores=1, progress=True, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys of new molecules and for the pairs (done, rate, time left, products) unless `progress=False` |
+| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `write_csv()` and `write_sdf()` of this and every derived pipeline, and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
+| `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False` |
 | `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
 | `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
-| `write_csv(path, *, properties=True)` | One row per product record, with molecular properties |
-| `write_sdf(path, *, properties=True)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
+| `write_csv(path, *, properties=True, n_cores=None, progress=None)` | One row per product record, with molecular properties (computed once per structure, in parallel with `n_cores > 1`, with a progress bar) |
+| `write_sdf(path, *, properties=True, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 
 The output methods return the same pipeline, so they can sit anywhere in the
 chain. Use absolute output paths; relative ones log a warning. Bundled
-reactions run in smartreact's `ReactionEnumerator`; see the
+reactions run in smartreact's `ReactionEnumerator`.
+
+**Speed.** Bundled templates are looked up by the functional-group keys of
+both reactants, which is about 30x faster per pair than trying every template
+of a reaction (about 1900x for all reactions). `react()` computes keys only
+for the key rules the selected reactions use (44 of 406 for `amide_coupling`,
+228 for `"all"`), once per molecule. It skips them for custom-only steps and
+uses keys stored on a `BBLibrary` (`compute_keys()`, `save()`/`load()`).
+Results do not depend on these choices or on `n_cores`. In a two-step test
+(20 acids x 80 amines, amide coupling then SNAr, 6,400 products, 4 cores),
+these changes cut the run from 61 s to 36 s with byte-identical output. See the
 [reaction_pipeline](notebooks/reaction_pipeline.ipynb) notebook for a
 runnable walkthrough.
 

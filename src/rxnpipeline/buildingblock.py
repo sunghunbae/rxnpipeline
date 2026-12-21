@@ -9,9 +9,12 @@ A library starts empty, ``BBLibrary(n_cores=..., progress=...)``, and is filled
 in a fluent chain with :meth:`BBLibrary.append_sdf` (each SDF file with its own
 name property) and :meth:`BBLibrary.append_smiles`; libraries can also be
 joined with :meth:`BBLibrary.combine` or ``+``.  Every molecule keeps the label
-of the source it came from.  Reading SDF files and :meth:`BBLibrary.clean` use
-the library's ``n_cores`` and ``progress`` settings.  A processed library is
-saved with :meth:`BBLibrary.save` and read back with :meth:`BBLibrary.load`.
+of the source it came from.  Reading SDF files, :meth:`BBLibrary.clean` and
+:meth:`BBLibrary.compute_keys` use the library's ``n_cores`` and ``progress``
+settings.  A processed library, optionally with the functional-group keys from
+:meth:`BBLibrary.compute_keys`, is saved with :meth:`BBLibrary.save` and read
+back with :meth:`BBLibrary.load`; :class:`~rxnpipeline.ReactionPipeline` then
+uses the stored keys instead of computing them.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from rdkit import Chem
 from smartreact.cleaning import clean_smiles
 from tqdm.auto import tqdm
 
+from ._keys import Keys, all_categories, compute_keys, rules_fingerprint
 from ._utils import _map_in_order, _prepare_output, _resolve_n_cores
 
 __all__ = ["BBLibrary"]
@@ -42,6 +46,11 @@ CHUNK_SIZE = 1000
 # First line of a file written by BBLibrary.save, followed by " rdkit=<version> n=<count>".
 _FORMAT_TAG = "# rxnpipeline-bblibrary v1"
 _COLUMNS = "smiles\tname\tlabel"
+# The same with a keys column (" keys=<rules fingerprint>" in the first line).
+_FORMAT_TAG_KEYS = "# rxnpipeline-bblibrary v2"
+_COLUMNS_KEYS = f"{_COLUMNS}\tkeys"
+# Keys column: "" = keys not computed, _NO_KEYS = computed but none found.
+_NO_KEYS = "-"
 # Characters the saved format cannot hold in a SMILES, name or label.
 _UNSTORABLE = "\t\r\n"
 
@@ -257,7 +266,9 @@ class BBLibrary(Mapping[str, str]):
             .append_sdf("amines_B.sdf", name_property="Catalog_ID")
             .append_smiles("amines_C.smi")
             .clean()
+            .compute_keys()  # optional: keys for ReactionPipeline, kept by save()
         )
+        amines.save("amines_clean.smi.gz")  # later: BBLibrary.load("amines_clean.smi.gz")
 
     Every method returns a **new** library with the same settings; this
     one is never modified.  :meth:`from_dict` and :meth:`load` start from a
@@ -267,12 +278,16 @@ class BBLibrary(Mapping[str, str]):
     :meth:`get_labels`, :attr:`labels` and :meth:`subset`); :meth:`label`
     renames one label or puts all molecules under one shared label.
     :meth:`clean` cleans all molecules together and reports per label.
+    :meth:`compute_keys` stores smartreact's functional-group keys of every
+    molecule (:attr:`has_keys`, :meth:`get_keys`); derived libraries keep the
+    keys of the SMILES they keep, and :meth:`save` / :meth:`load` store them.
 
     Parameters
     ----------
     n_cores : int, default 1
-        Worker processes for :meth:`append_sdf` and :meth:`clean`; ``0`` or
-        ``-1`` means all CPUs.  The result is identical for every *n_cores*.
+        Worker processes for :meth:`append_sdf`, :meth:`clean` and
+        :meth:`compute_keys`; ``0`` or ``-1`` means all CPUs.  The result is
+        identical for every *n_cores*.
     progress : bool, default True
         Show progress bars (``tqdm``; a widget in notebooks, text on stderr
         otherwise).
@@ -291,6 +306,8 @@ class BBLibrary(Mapping[str, str]):
     def __init__(self, *, n_cores: int = 1, progress: bool = True) -> None:
         self._library: dict[str, str] = {}
         self._labels: dict[str, str] = {}
+        # all-rule functional-group keys of some or all molecules (compute_keys)
+        self._keys: dict[str, Keys] = {}
         self._n_cores = n_cores
         self._progress = progress
 
@@ -301,15 +318,28 @@ class BBLibrary(Mapping[str, str]):
         labels: dict[str, str],
         n_cores: int = 1,
         progress: bool = True,
+        keys: dict[str, Keys] | None = None,
     ) -> BBLibrary:
         obj = cls(n_cores=n_cores, progress=progress)
         obj._library = library
         obj._labels = labels
+        obj._keys = keys or {}
         return obj
 
-    def _derive(self, library: dict[str, str], labels: dict[str, str]) -> BBLibrary:
-        """A new library with *library* and *labels* and this library's settings."""
-        return type(self)._from_parts(library, labels, self._n_cores, self._progress)
+    def _derive(
+        self,
+        library: dict[str, str],
+        labels: dict[str, str],
+        keys: dict[str, Keys] | None = None,
+    ) -> BBLibrary:
+        """A new library with *library* and *labels* and this library's settings.
+
+        Without *keys*, the stored keys of the SMILES still in *library* are
+        kept (keys depend on the structure only).
+        """
+        if keys is None:
+            keys = {s: self._keys[s] for s in library if s in self._keys} if self._keys else {}
+        return type(self)._from_parts(library, labels, self._n_cores, self._progress, keys)
 
     @property
     def n_cores(self) -> int:
@@ -509,9 +539,13 @@ class BBLibrary(Mapping[str, str]):
         """
         library: dict[str, str] = {}
         labels: dict[str, str] = {}
+        keys: dict[str, Keys] = {}
         n_dup = 0
         for lib in libraries:
             lib_labels = lib._labels if isinstance(lib, BBLibrary) else {}
+            if isinstance(lib, BBLibrary):
+                for smi, k in lib._keys.items():
+                    keys.setdefault(smi, k)
             for smi, name in lib.items():
                 if smi in library:
                     n_dup += 1
@@ -538,9 +572,10 @@ class BBLibrary(Mapping[str, str]):
             n_dup,
         )
         first = next((lib for lib in libraries if isinstance(lib, BBLibrary)), None)
+        keys = {s: k for s, k in keys.items() if s in library}
         if first is None:
-            return cls._from_parts(library, labels)
-        return cls._from_parts(library, labels, first._n_cores, first._progress)
+            return cls._from_parts(library, labels, keys=keys)
+        return cls._from_parts(library, labels, first._n_cores, first._progress, keys)
 
     def __add__(self, other: object) -> BBLibrary:
         if not isinstance(other, Mapping):
@@ -641,6 +676,58 @@ class BBLibrary(Mapping[str, str]):
         """Return a copy of the ``{smiles: name}`` dictionary."""
         return dict(self._library)
 
+    @property
+    def has_keys(self) -> bool:
+        """Whether every molecule has stored keys (see :meth:`compute_keys`)."""
+        return len(self._keys) == len(self._library)
+
+    def get_keys(self) -> dict[str, list[str]]:
+        """Return ``{smiles: sorted keys}`` for the molecules with stored keys."""
+        return {s: sorted(self._keys[s]) for s in self._library if s in self._keys}
+
+    def compute_keys(
+        self,
+        *,
+        n_cores: int | None = None,
+        progress: bool | None = None,
+    ) -> BBLibrary:
+        """Return a new library that stores the functional-group keys of every molecule.
+
+        The keys are smartreact's Level-3 categories that bundled templates
+        are looked up by, computed with **all** key rules, so they serve
+        every reaction.  :meth:`ReactionPipeline.react` uses stored keys
+        instead of computing them, and :meth:`save` writes them, so a
+        library loaded with :meth:`load` needs no key computation.  Only
+        molecules without stored keys are computed.  Methods that return a
+        new library keep the keys of the SMILES they keep (:meth:`clean`
+        keeps them for structures it does not change); molecules added
+        later have none until ``compute_keys()`` is called again.
+
+        Parameters
+        ----------
+        n_cores : int, optional
+            Worker processes; ``0`` or ``-1`` means all CPUs.  Default: the
+            library's :attr:`n_cores`.  The keys are identical for every
+            *n_cores*.
+        progress : bool, optional
+            Show a progress bar.  Default: the library's :attr:`progress`.
+        """
+        n_cores = self._n_cores if n_cores is None else n_cores
+        progress = self._progress if progress is None else progress
+        missing = [s for s in self._library if s not in self._keys]
+        keys = dict(self._keys)
+        if missing:
+            found = compute_keys(
+                missing, all_categories(), n_cores=n_cores, progress=progress, desc="keys"
+            )
+            keys.update(zip(missing, found, strict=True))
+        logger.info(
+            "Keys: computed for %d molecules, %d already stored",
+            len(missing),
+            len(self._library) - len(missing),
+        )
+        return self._derive(dict(self._library), dict(self._labels), keys)
+
     def save(self, path: str | Path) -> BBLibrary:
         """Write the library to a tab-separated SMILES file; read it back with :meth:`load`.
 
@@ -651,6 +738,16 @@ class BBLibrary(Mapping[str, str]):
             smiles\tname\tlabel
             CCN\tethylamine\tamines_A
             NCc1ccccc1\tbenzylamine\tamines_B
+
+        When molecules have stored keys (:meth:`compute_keys`), the format is
+        ``v2``: the first line also records a fingerprint of smartreact's key
+        rules and a fourth ``keys`` column holds the comma-separated keys
+        (``-`` for none found, empty for not computed)::
+
+            # rxnpipeline-bblibrary v2 rdkit=2025.09.1 keys=c526c4a457a7 n=2
+            smiles\tname\tlabel\tkeys
+            CCN\tethylamine\tamines_A\tAmine_Primary_SaturatedAliphatic
+            CC\tethane\tamines_B\t-
 
         Molecules keep their order.  Besides :meth:`load`, the file can be
         read by :meth:`append_smiles` (``delimiter="\\t", header=True``), RDKit
@@ -685,11 +782,28 @@ class BBLibrary(Mapping[str, str]):
             )
         out = _prepare_output(path)
         with _open_text(out, "w") as fh:
-            fh.write(f"{_FORMAT_TAG} rdkit={rdkit.__version__} n={len(self._library)}\n")
-            fh.write(f"{_COLUMNS}\n")
-            for smi, name, label in rows:
-                fh.write(f"{smi}\t{name}\t{label}\n")
-        logger.info("Saved %d molecules (labels %s) to %s", len(rows), self.labels, out)
+            if not self._keys:
+                fh.write(f"{_FORMAT_TAG} rdkit={rdkit.__version__} n={len(self._library)}\n")
+                fh.write(f"{_COLUMNS}\n")
+                for smi, name, label in rows:
+                    fh.write(f"{smi}\t{name}\t{label}\n")
+            else:
+                fh.write(
+                    f"{_FORMAT_TAG_KEYS} rdkit={rdkit.__version__} keys={rules_fingerprint()} "
+                    f"n={len(self._library)}\n"
+                )
+                fh.write(f"{_COLUMNS_KEYS}\n")
+                for smi, name, label in rows:
+                    k = self._keys.get(smi)
+                    field = "" if k is None else (",".join(sorted(k)) or _NO_KEYS)
+                    fh.write(f"{smi}\t{name}\t{label}\t{field}\n")
+        logger.info(
+            "Saved %d molecules (labels %s, keys for %d) to %s",
+            len(rows),
+            self.labels,
+            len(self._keys),
+            out,
+        )
         return self
 
     @classmethod
@@ -718,13 +832,19 @@ class BBLibrary(Mapping[str, str]):
         n_cores, progress
             Settings of the returned library, as in the constructor.
 
+        Stored keys (``v2`` files) are loaded too, unless smartreact's key
+        rules changed since the file was saved: then they are dropped with a
+        warning (call :meth:`compute_keys` and :meth:`save` again).  With
+        ``validate=True``, keys are kept for the SMILES that do not change.
+
         Raises
         ------
         FileNotFoundError
             If *path* is not a file.
         ValueError
             If the file was not written by :meth:`save`, a line does not have
-            exactly three tab-separated columns, a SMILES is empty or repeated
+            exactly three (``v1``) or four (``v2``) tab-separated columns, a
+            stored key is not a smartreact key, a SMILES is empty or repeated
             (``validate=False``), or the number of molecules differs from the
             count in the first line (truncated or edited file).
         """
@@ -732,32 +852,54 @@ class BBLibrary(Mapping[str, str]):
         if not p.is_file():
             raise FileNotFoundError(f"Library file not found: {p}")
         rows: list[tuple[int, str, str, str]] = []
+        key_fields: dict[str, str] = {}
         with _open_text(p, "r") as fh:
             tag = fh.readline().rstrip("\n")
-            if not tag.startswith(_FORMAT_TAG):
+            with_keys = tag.startswith(_FORMAT_TAG_KEYS)
+            if not with_keys and not tag.startswith(_FORMAT_TAG):
                 raise ValueError(
                     f"{p} was not written by BBLibrary.save (first line {tag[:60]!r}); "
                     "use BBLibrary().append_smiles(path) for other SMILES files"
                 )
             meta = dict(f.split("=", 1) for f in tag[len(_FORMAT_TAG) :].split() if "=" in f)
-            if fh.readline().rstrip("\n") != _COLUMNS:
-                raise ValueError(f"{p}, line 2: expected the column header {_COLUMNS!r}")
+            columns = _COLUMNS_KEYS if with_keys else _COLUMNS
+            n_columns = columns.count("\t") + 1
+            if fh.readline().rstrip("\n") != columns:
+                raise ValueError(f"{p}, line 2: expected the column header {columns!r}")
             for lineno, line in enumerate(fh, start=3):
                 line = line.rstrip("\n")
                 if not line:
                     continue
                 parts = line.split("\t")
-                if len(parts) != 3 or not parts[0] or not parts[2]:
+                if len(parts) != n_columns or not parts[0] or not parts[2]:
                     raise ValueError(
-                        f"{p}, line {lineno}: expected 'smiles<TAB>name<TAB>label', "
+                        f"{p}, line {lineno}: expected {columns.replace(chr(9), '<TAB>')!r}, "
                         f"got {line[:80]!r}"
                     )
                 rows.append((lineno, parts[0], parts[1], parts[2]))
+                if with_keys and parts[3]:
+                    key_fields[parts[0]] = parts[3]
         if "n" in meta and int(meta["n"]) != len(rows):
             raise ValueError(
                 f"{p}: the header says n={meta['n']} but {len(rows)} molecules were read; "
                 "the file is truncated or was edited"
             )
+        keys: dict[str, Keys] = {}
+        if key_fields and meta.get("keys") != rules_fingerprint():
+            logger.warning(
+                "%s: stored keys dropped, smartreact's key rules changed since the file was "
+                "saved (fingerprint %s, now %s); call compute_keys() and save() again",
+                p,
+                meta.get("keys"),
+                rules_fingerprint(),
+            )
+        elif key_fields:
+            known = all_categories()
+            for smi, field in key_fields.items():
+                k = frozenset() if field == _NO_KEYS else frozenset(field.split(","))
+                if not k <= known:
+                    raise ValueError(f"{p}: unknown keys {sorted(k - known)} for {smi!r}")
+                keys[smi] = k
         if validate:
             entries = (
                 (f"line {ln}", _to_smiles(Chem.MolFromSmiles(smi)), name, lab)
@@ -766,7 +908,8 @@ class BBLibrary(Mapping[str, str]):
             new_library: dict[str, str] = {}
             new_labels: dict[str, str] = {}
             _merge_entries(new_library, new_labels, entries, str(p), "mol")
-            return cls._from_parts(new_library, new_labels, n_cores, progress)
+            kept = {s: k for s, k in keys.items() if s in new_library}
+            return cls._from_parts(new_library, new_labels, n_cores, progress, kept)
         saved_rdkit = meta.get("rdkit")
         if saved_rdkit and saved_rdkit != rdkit.__version__:
             logger.warning(
@@ -783,8 +926,14 @@ class BBLibrary(Mapping[str, str]):
                 raise ValueError(f"{p}, line {ln}: duplicate SMILES {smi!r}")
             library[smi] = name
             labels[smi] = lab
-        obj = cls._from_parts(library, labels, n_cores, progress)
-        logger.info("Loaded %d molecules (labels %s) from %s", len(library), obj.labels, p)
+        obj = cls._from_parts(library, labels, n_cores, progress, keys)
+        logger.info(
+            "Loaded %d molecules (labels %s, keys for %d) from %s",
+            len(library),
+            obj.labels,
+            len(keys),
+            p,
+        )
         return obj
 
     def clean(

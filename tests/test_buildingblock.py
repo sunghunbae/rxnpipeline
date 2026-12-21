@@ -630,3 +630,100 @@ def test_unguarded_spawn_script_fails_with_guard_hint(tmp_path):
     result = run_script(tmp_path, "spawn", guarded=False)
     assert result.returncode != 0
     assert 'if __name__ == "__main__":' in result.stderr
+
+
+# --------------------------------------------------------------------------- #
+# stored functional-group keys
+# --------------------------------------------------------------------------- #
+KEYED = {
+    Chem.CanonSmiles("NCC"): "EtNH2",
+    Chem.CanonSmiles("OC(=O)c1cccnc1"): "NicOH",
+    Chem.CanonSmiles("CC"): "ethane",  # no keys
+}
+
+
+def smartreact_keys(smiles: list[str]) -> dict[str, list[str]]:
+    from smartreact import KeyGenerator, preprocess_smiles
+
+    with KeyGenerator(n_cores=1) as keygen:
+        found = preprocess_smiles(smiles, keygen)
+    return {s: sorted(found.get(s, ())) for s in smiles}
+
+
+@pytest.mark.parametrize("n_cores", [1, 2])
+def test_compute_keys_matches_smartreact(n_cores):
+    lib = BBLibrary.from_dict(KEYED)
+    assert not lib.has_keys and lib.get_keys() == {}
+    keyed = lib.compute_keys(n_cores=n_cores, progress=False)
+    assert keyed.has_keys and not lib.has_keys  # a new library
+    assert keyed.get_keys() == smartreact_keys(list(KEYED))
+    assert keyed.get_keys()[Chem.CanonSmiles("CC")] == []
+    assert dict(keyed) == KEYED
+
+
+@pytest.mark.parametrize("suffix", [".smi", ".smi.gz"])
+def test_save_load_round_trips_keys(tmp_path, suffix):
+    keyed = BBLibrary.from_dict(KEYED, "amines").compute_keys(progress=False)
+    path = tmp_path / f"lib{suffix}"
+    keyed.save(path)
+    opener = gzip.open if suffix.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    assert lines[0].startswith("# rxnpipeline-bblibrary v2 ")
+    assert f"keys={bb.rules_fingerprint()}" in lines[0] and lines[0].endswith(" n=3")
+    assert lines[1] == "smiles\tname\tlabel\tkeys"
+    assert lines[2] == "CCN\tEtNH2\tamines\tAmine_Primary_SaturatedAliphatic"
+    assert lines[4] == "CC\tethane\tamines\t-"
+    loaded = BBLibrary.load(path)
+    assert loaded.has_keys and loaded.get_keys() == keyed.get_keys()
+    assert dict(loaded) == KEYED and loaded.get_labels() == keyed.get_labels()
+    assert BBLibrary.load(path, validate=True).get_keys() == keyed.get_keys()
+
+
+def test_partial_keys_and_libraries_without_keys(tmp_path):
+    plain = BBLibrary.from_dict(KEYED)
+    plain.save(tmp_path / "v1.smi")
+    assert (tmp_path / "v1.smi").read_text().startswith("# rxnpipeline-bblibrary v1 ")
+    assert BBLibrary.load(tmp_path / "v1.smi").get_keys() == {}
+    partial = plain.compute_keys(progress=False) + {Chem.CanonSmiles("CCO"): "EtOH"}
+    assert not partial.has_keys and len(partial.get_keys()) == 3
+    partial.save(tmp_path / "partial.smi")
+    assert "CCO\tEtOH\tlibrary\t\n" in (tmp_path / "partial.smi").read_text()
+    loaded = BBLibrary.load(tmp_path / "partial.smi")
+    assert loaded.get_keys() == partial.get_keys() and len(loaded) == 4
+    # only the missing molecule is computed
+    assert loaded.compute_keys(progress=False).has_keys
+
+
+def test_derived_libraries_keep_keys(tmp_path):
+    keyed = BBLibrary.from_dict(KEYED, "a").compute_keys(progress=False)
+    expected = keyed.get_keys()
+    assert keyed.label("b").get_keys() == expected
+    assert keyed.subset("a").get_keys() == expected
+    assert (BBLibrary.from_dict({"CCO": "x"}) + keyed).get_keys() == expected
+    salted = BBLibrary.from_dict({"CCN.Cl": "EtNH2.HCl", "CC": "ethane"}).compute_keys(
+        progress=False
+    )
+    cleaned = salted.clean(progress=False)
+    # the unchanged structure keeps its keys; the cleaned salt has none yet
+    assert cleaned.get_keys() == {"CC": []} and set(cleaned) == {"CCN", "CC"}
+
+
+def test_load_drops_keys_of_other_rules_and_rejects_unknown_keys(tmp_path, caplog):
+    path = tmp_path / "lib.smi"
+    BBLibrary.from_dict(KEYED).compute_keys(progress=False).save(path)
+    text = path.read_text()
+    stale = tmp_path / "stale.smi"
+    stale.write_text(text.replace(f"keys={bb.rules_fingerprint()}", "keys=000000000000"))
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        loaded = BBLibrary.load(stale)
+    assert loaded.get_keys() == {} and len(loaded) == 3
+    assert "stored keys dropped" in caplog.text
+    bad = tmp_path / "bad.smi"
+    bad.write_text(text.replace("\t-\n", "\tNotAKey\n"))
+    with pytest.raises(ValueError, match="unknown keys"):
+        BBLibrary.load(bad)
+    short = tmp_path / "short.smi"
+    short.write_text(text.replace("\t-\n", "\n"))
+    with pytest.raises(ValueError, match="line 5"):
+        BBLibrary.load(short)
