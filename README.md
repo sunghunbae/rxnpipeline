@@ -139,13 +139,18 @@ find_reactions("NCC", "BrCc1ccccc1", "CCNCc1ccccc1", ["all", n_alk])  # ['n_alky
 
 ### Custom reactions
 
-Custom reactions go into `reaction_list` as `Reaction(name, smarts)` objects.
-Whatever `reaction_list` holds is exactly what runs:
+Custom reactions go into the `reaction_list` of `ReactionPipeline.react()`
+(see [Multi-step pipelines](#multi-step-pipelines)) as `Reaction(name, smarts)`
+objects. Whatever `reaction_list` holds is exactly what runs:
 
 ```python
-from rxnpipeline import Reaction
+from rxnpipeline import Reaction, ReactionPipeline
 
 n_alk = Reaction("n_alkylation", "[NX3;H1,H2;!$(NC=O):1].[CH2:2][Br,Cl,I]>>[N:1][C:2]")
+
+amines = {"NCC": "ethylamine", "C1CCNCC1": "piperidine"}  # or a BBLibrary
+halides = {"BrCc1ccccc1": "benzyl_bromide", "Fc1ccc([N+](=O)[O-])cc1": "4F_nitrobenzene"}
+p = ReactionPipeline(amines)
 
 p.react(halides, reaction_list=n_alk)                   # custom only
 p.react(halides, reaction_list=["snar_amine", n_alk])   # bundled + custom
