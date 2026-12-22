@@ -525,6 +525,30 @@ def test_deprotect_keeps_original_when_result_is_invalid(caplog):
     assert all(Chem.MolFromSmiles(s) is not None for s in d.to_dict())
 
 
+CHROMANE_KETAL_ACID = "COC1(C)CCc2cc(C(=O)O)ccc2O1"
+
+
+def test_react_deprotect_keeps_bb_whose_deprotection_is_invalid(caplog):
+    """RDKit's Acetal/Ketal rule opens the 2-methoxychromane and breaks the benzene ring.
+
+    react(deprotect=True) used to raise AtomKekulizeException (non-ring atom marked
+    aromatic); now the building block is kept protected and a warning is logged.
+    """
+    from rxnpipeline.deprotection import _predeprotect_and_cap
+
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.deprotection"):
+        assert _predeprotect_and_cap(CHROMANE_KETAL_ACID, get_deprotections()) == (
+            CHROMANE_KETAL_ACID
+        )
+    assert "gave an invalid molecule" in caplog.text
+    assert "kept it protected" in caplog.text
+
+    p = ReactionPipeline({ETHYLAMINE: "EtNH2"}, progress=False).react(
+        {CHROMANE_KETAL_ACID: "ketal_acid"}, reaction_list=["amide_coupling"], deprotect=True
+    )
+    assert set(p.to_dict()) == {canon("CCNC(=O)c1ccc2c(c1)CCC(C)(OC)O2")}
+
+
 def test_react_drops_products_rdkit_cannot_parse(tmp_path, caplog):
     """A loose custom SMARTS alkylates pyridine N to a neutral 4-bonded N: dropped at react()."""
     loose = Reaction("n_alkylation_loose", "[n:1].[CH2:2][Br]>>[n:1][C:2]")

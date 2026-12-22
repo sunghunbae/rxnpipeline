@@ -383,8 +383,11 @@ def _predeprotect_and_cap(
     atoms whose total-H count increases are deprotection sites, and one
     hydrogen on each site is replaced by a single-bonded xenon.
 
-    Returns the original *smiles* unchanged when no rule fires.
-    Stereochemistry (R/S and E/Z) is preserved.
+    Returns the original *smiles* unchanged when no rule fires, or (with a
+    warning) when the deprotected structure is not a valid molecule, e.g.
+    RDKit's Acetal/Ketal rule opening a 2-alkoxychromane breaks the benzene
+    ring (``non-ring atom marked aromatic``); :func:`deprotect_smiles`
+    rejects the same structures.  Stereochemistry (R/S and E/Z) is preserved.
     """
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
@@ -414,6 +417,15 @@ def _predeprotect_and_cap(
 
     if not sites:
         return smiles  # nothing was deprotected
+
+    problem = _smiles_problem(Chem.MolToSmiles(dp))
+    if problem:
+        logger.warning(
+            "Deprotection of %s gave an invalid molecule (%s); kept it protected",
+            smiles,
+            problem,
+        )
+        return smiles
 
     rw2 = Chem.RWMol(dp)
     for idx, n_gained in sites:
