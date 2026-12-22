@@ -375,7 +375,7 @@ missing parent folders and logs a warning for a relative output path.
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
 that survive reaction conditions: enumerate with the protected building
 blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
-built-in RDKit `rdDeprotect` rules plus 18 custom rules. Three built-in amine
+built-in RDKit `rdDeprotect` rules plus 21 custom rules. Three built-in amine
 rules are left out by default because they would also undo bonds formed by
 the enumerated reaction:
 
@@ -418,8 +418,8 @@ for d in get_deprotections():
 
 #### Deprotection rules
 
-`get_deprotections()` returns these 40 rules in the order they are applied:
-the 18 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
+`get_deprotections()` returns these 43 rules in the order they are applied:
+the 21 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
 Classes and full names are RDKit's `deprotection_class` and `full_name`
 (underscores shown as spaces).
 
@@ -441,6 +441,9 @@ Classes and full names are RDKit's `deprotection_class` and `full_name`
 | amine | `[n:1]C(=O)O[C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[nH:1]` | Cbz | carbobenzyloxy aromatic N |
 | amine | `[n:1]S(=O)(=O)c1[c;H1][c;H1]c([C;H3])[c;H1][c;H1]1>>[nH:1]` | Ts | tosyl aromatic N |
 | amine | `[n:1]C(=O)O[C;H2][C;H1]1c2ccccc2-c2ccccc21>>[nH:1]` | Fmoc | 9-fluorenylmethyloxycarbonyl aromatic N |
+| amine | `[n:1]C(=O)O[C;H2]C=C>>[nH:1]` | Alloc | allyloxycarbonyl aromatic N |
+| amine | `[n:1]C(=O)O[C;H2]C(Cl)(Cl)Cl>>[nH:1]` | Troc | 2,2,2-trichloroethoxycarbonyl aromatic N |
+| amine | `[n:1]C(c1ccccc1)(c1ccccc1)c1ccccc1>>[nH:1]` | Trt | trityl aromatic N |
 | alcohol | `CC(C)([Si](c1ccccc1)(c1ccccc1)[O;H0:1])C>>[O;H1:1]` | TBDPS | tert-butyldiphenylsilyl |
 | alcohol | `[O;H0;R0;!$(OC(=O)[#7]):1][C;H2;R0]C=C>>[O;H1:1]` | Allyl | allyl ether |
 | alcohol | `CC(C)([Si](C)(C)[O;H0:1])C>>[O;H1:1]` | TBDMS | tert-butyldimethylsilyl |

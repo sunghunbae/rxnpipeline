@@ -10,10 +10,10 @@ reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
 The default rule set combines 22 of the 25 built-in RDKit ``rdDeprotect``
-rules with 18 custom rules for thiol, carboxylic-acid ester, additional amine
-(including SEM, Boc, Cbz, Ts and Fmoc on aromatic ring nitrogens, which get
-their N-H back) and additional alcohol protecting groups that are common in vendor
-catalogues.
+rules with 21 custom rules for thiol, carboxylic-acid ester, additional amine
+(including SEM, Boc, Cbz, Ts, Fmoc, Alloc, Troc and Trt on aromatic ring
+nitrogens, which get their N-H back) and additional alcohol protecting groups
+that are common in vendor catalogues.
 
 Three built-in amine rules are left out by default because, after
 enumeration, they cannot tell a protecting group from a bond that the
@@ -164,6 +164,24 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "Fmoc",
         "9-fluorenylmethyloxycarbonyl_aromatic_N",
     ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(=O)O[C;H2]C=C>>[nH:1]",
+        "Alloc",
+        "allyloxycarbonyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(=O)O[C;H2]C(Cl)(Cl)Cl>>[nH:1]",
+        "Troc",
+        "2,2,2-trichloroethoxycarbonyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(c1ccccc1)(c1ccccc1)c1ccccc1>>[nH:1]",
+        "Trt",
+        "trityl_aromatic_N",
+    ),
     # ── Alcohol (additional) ──
     rdDeprotect.DeprotectData(
         "alcohol",
@@ -198,7 +216,7 @@ def get_deprotections(
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
-    The list starts with the 18 rxnpipeline custom rules (when
+    The list starts with the 21 rxnpipeline custom rules (when
     *include_custom* is True), followed by the RDKit built-in rules.
     Custom rules run first so that multi-step protecting groups (e.g. Acm)
     are removed before a built-in rule can partially match them.
@@ -224,7 +242,7 @@ def get_deprotections(
     -------
     list[rdDeprotect.DeprotectData]
         22 built-in rules by default, plus 2 with ``include_n_acyl=True``
-        and 1 with ``include_pmp=True`` (25 with both); plus 18 custom rules
+        and 1 with ``include_pmp=True`` (25 with both); plus 21 custom rules
         when *include_custom* is True.
     """
     excluded: set[tuple[str, str]] = set()

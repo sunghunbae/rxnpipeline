@@ -662,7 +662,7 @@ class ReactionPipeline:
         deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
             Rules to apply.  None (default) uses
             :func:`~rxnpipeline.get_deprotections`: 22 of the 25 RDKit
-            built-ins plus rxnpipeline's 18 custom rules.  The N-acetyl,
+            built-ins plus rxnpipeline's 21 custom rules.  The N-acetyl,
             N-benzoyl and N-para-methoxyphenyl (PMP) amine rules are left
             out because they would also undo bonds formed by :meth:`react`
             (amides of acetic/benzoic acid, products of p-anisidine); pass

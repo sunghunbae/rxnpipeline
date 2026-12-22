@@ -18,9 +18,9 @@ def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
     assert len(builtin_only) == 22  # 25 built-in minus N-Ac, N-Bz and N-PMP
-    assert len(full) == 18 + 22
+    assert len(full) == 21 + 22
     # Custom rules first (for ordering), built-in after.
-    for a, b in zip(full[18:], builtin_only, strict=True):
+    for a, b in zip(full[21:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
 
 
@@ -109,7 +109,7 @@ def test_post_enumeration_amide_coupling_keeps_amide():
 
 
 def test_custom_classes_cover_thiol_acid_amine_alcohol():
-    custom = get_deprotections(include_custom=True)[:18]
+    custom = get_deprotections(include_custom=True)[:21]
     classes = {d.deprotection_class for d in custom}
     assert classes == {"thiol", "acid", "amine", "alcohol"}
 
@@ -245,8 +245,18 @@ def test_post_enumeration_deprotect():
         ("COC(=O)c1ccc2c(c1)ccn2S(=O)(=O)c1ccc(C)cc1", "O=C(O)c1ccc2[nH]ccc2c1"),
         # phenylsulfonyl (not tosyl) on ring N is kept
         ("O=S(=O)(c1ccccc1)n1cccc1", "O=S(=O)(c1ccccc1)n1cccc1"),
-        # Alloc on ring N is kept, not cut by the allyl-ether rule to N-COOH
-        ("C=CCOC(=O)n1ccc2ccccc21", "C=CCOC(=O)n1ccc2ccccc21"),
+        # Alloc on ring N is now removed by the aromatic-N Alloc rule
+        ("C=CCOC(=O)n1ccc2ccccc21", "c1ccc2[nH]ccc2c1"),  # Alloc-indole
+        ("C=CCOC(=O)n1cccn1", "c1cn[nH]c1"),  # Alloc-pyrazole
+        ("C=CCOC(=O)n1ccnc1", "c1c[nH]cn1"),  # Alloc-imidazole
+        # Troc on ring N removed by aromatic-N Troc rule
+        ("O=C(OCC(Cl)(Cl)Cl)n1ccc2ccccc21", "c1ccc2[nH]ccc2c1"),  # Troc-indole
+        ("O=C(OCC(Cl)(Cl)Cl)n1cccn1", "c1cn[nH]c1"),  # Troc-pyrazole
+        # Trt on ring N removed by aromatic-N Trt rule
+        ("c1ccc(C(c2ccccc2)(c2ccccc2)n2ccc3ccccc32)cc1", "c1ccc2[nH]ccc2c1"),  # Trt-indole
+        ("c1ccc(C(c2ccccc2)(c2ccccc2)n2cccn2)cc1", "c1cn[nH]c1"),  # Trt-pyrazole
+        ("c1ccc(C(c2ccccc2)(c2ccccc2)n2ccnc2)cc1", "c1c[nH]cn1"),  # Trt-imidazole
+        ("c1ccc(C(c2ccccc2)(c2ccccc2)n2ccnn2)cc1", "c1c[nH]nn1"),  # Trt-triazole
         # carbonates are not esters of a carboxylic acid: kept
         ("COC(=O)OC", "COC(=O)OC"),
         ("CCOC(=O)OCC", "CCOC(=O)OCC"),
