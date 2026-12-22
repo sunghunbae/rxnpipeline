@@ -554,7 +554,7 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
         .unique()
         .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
                 name="heavy_atoms<=35")
-        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, ...
+        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, LogP, HBD, HBA, ...
         .write_sdf("/data/out/products.sdf")  # same columns as SD properties
         .write_smi("/data/out/products.smi")
     )

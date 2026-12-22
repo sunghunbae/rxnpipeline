@@ -84,7 +84,7 @@ from pathlib import Path
 from typing import Literal, TypeVar, cast
 
 from rdkit import Chem
-from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
+from rdkit.Chem import QED, AllChem, Crippen, Descriptors, rdMolDescriptors
 from smartreact import ReactionEnumerator, ReactionResult
 from tqdm.auto import tqdm
 
@@ -121,7 +121,16 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 #: Molecular-property columns appended to every CSV row, in this order.
-PROPERTY_COLUMNS: tuple[str, ...] = ("mw", "heavy_atoms", "rotatable_bonds", "tpsa", "qed")
+PROPERTY_COLUMNS: tuple[str, ...] = (
+    "mw",
+    "heavy_atoms",
+    "rotatable_bonds",
+    "tpsa",
+    "qed",
+    "logp",
+    "hbd",
+    "hba",
+)
 
 #: Full CSV header written by :meth:`ReactionPipeline.write_csv`.
 CSV_COLUMNS: tuple[str, ...] = (
@@ -166,8 +175,11 @@ def compute_properties(smiles: str) -> list[float | int | str]:
     Returns
     -------
     list
-        ``[MW, heavy atoms, rotatable bonds, TPSA, QED]``.  MW and TPSA are
-        rounded to 2 decimals, QED to 3.  If the SMILES cannot be parsed or
+        ``[MW, heavy atoms, rotatable bonds, TPSA, QED, LogP, HBD, HBA]``.
+        LogP is Crippen's (``Crippen.MolLogP``); HBD and HBA are RDKit's
+        ``CalcNumHBD`` / ``CalcNumHBA`` counts (the same as
+        ``Descriptors.NumHDonors`` / ``NumHAcceptors``).  MW, TPSA and LogP
+        are rounded to 2 decimals, QED to 3.  If the SMILES cannot be parsed or
         a descriptor fails, a warning is logged and a list of empty strings
         is returned so the caller can still write (and count) the row.
     """
@@ -191,6 +203,9 @@ def _properties(smiles: str) -> tuple[PropertyValues, str | None]:
             rdMolDescriptors.CalcNumRotatableBonds(mol),
             round(rdMolDescriptors.CalcTPSA(mol), 2),
             round(QED.qed(mol), 3),
+            round(Crippen.MolLogP(mol), 2),  # type: ignore[attr-defined]
+            rdMolDescriptors.CalcNumHBD(mol),
+            rdMolDescriptors.CalcNumHBA(mol),
         ], None
     except Exception as exc:  # RDKit descriptor errors are untyped; reported, never silent
         return [""] * len(PROPERTY_COLUMNS), f"Property calculation failed for {smiles}: {exc}"

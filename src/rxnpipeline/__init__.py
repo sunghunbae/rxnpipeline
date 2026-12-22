@@ -25,7 +25,7 @@ from .pipeline import (
     find_reactions,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AROMATIC_N_ALKYL_RULES",

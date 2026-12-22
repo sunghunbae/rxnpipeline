@@ -71,12 +71,37 @@ def write_sdf(path: Path, entries: list[tuple[str, str]]) -> None:
 def test_compute_properties_values():
     props = compute_properties("CCO")
     assert len(props) == len(PROPERTY_COLUMNS)
-    mw, heavy, rot, tpsa, qed = props
+    mw, heavy, rot, tpsa, qed, logp, hbd, hba = props
     assert mw == pytest.approx(46.07, abs=0.01)
     assert heavy == 3
     assert rot == 0
     assert tpsa == pytest.approx(20.23, abs=0.01)
     assert 0 < qed < 1
+    assert logp == pytest.approx(-0.0014, abs=0.01)  # Crippen LogP of ethanol
+    assert (hbd, hba) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("smiles", "hbd", "hba"),
+    [
+        ("CC(=O)Nc1ccc(O)cc1", 2, 2),  # paracetamol: NH + OH; C=O + phenol O
+        ("OC(=O)c1cccnc1", 1, 2),  # nicotinic acid: OH; carbonyl O + pyridine N
+        ("CCN(CC)CC", 0, 1),  # triethylamine
+        ("c1ccccc1", 0, 0),
+    ],
+)
+def test_compute_properties_hbd_hba(smiles, hbd, hba):
+    from rdkit.Chem import Crippen, Descriptors
+
+    props = dict(zip(PROPERTY_COLUMNS, compute_properties(smiles), strict=True))
+    assert (props["hbd"], props["hba"]) == (hbd, hba)
+    mol = Chem.MolFromSmiles(smiles)
+    # agree with RDKit's Descriptors module and Crippen, the reference implementations
+    assert (props["hbd"], props["hba"]) == (
+        Descriptors.NumHDonors(mol),
+        Descriptors.NumHAcceptors(mol),
+    )
+    assert props["logp"] == round(Crippen.MolLogP(mol), 2)
 
 
 def test_compute_properties_unparseable_returns_blanks(caplog):

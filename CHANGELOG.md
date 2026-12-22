@@ -2,6 +2,16 @@
 
 This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- Property columns `logp` (Crippen LogP, `Crippen.MolLogP`, 2 decimals), `hbd` and `hba` (hydrogen-bond donors and acceptors, `rdMolDescriptors.CalcNumHBD` / `CalcNumHBA`, the same counts as `Descriptors.NumHDonors` / `NumHAcceptors`), computed by `compute_properties()` and written by `write_csv()` and `write_sdf()`
+
+### Changed
+
+- `PROPERTY_COLUMNS` and `CSV_COLUMNS` end with `logp`, `hbd` and `hba`, so CSV rows and SDF records have 16 columns instead of 13; the first 13 columns and their values are unchanged
+
 ## [0.1.0] - Unreleased
 
 First release as a separate add-on package. These features were first written
