@@ -9,6 +9,7 @@ from .buildingblock import BBLibrary
 from .catalog import available_reactions, print_reactions
 from .custom import CustomReactionEnumerator
 from .deprotection import (
+    ACETAL_KETAL_RULES,
     AROMATIC_N_ALKYL_RULES,
     N_ACYL_RULES,
     PMP_RULES,
@@ -28,6 +29,7 @@ from .pipeline import (
 __version__ = "0.2.0"
 
 __all__ = [
+    "ACETAL_KETAL_RULES",
     "AROMATIC_N_ALKYL_RULES",
     "CSV_COLUMNS",
     "N_ACYL_RULES",

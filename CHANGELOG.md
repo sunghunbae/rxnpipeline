@@ -11,6 +11,7 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 ### Changed
 
 - `PROPERTY_COLUMNS` and `CSV_COLUMNS` end with `logp`, `hbd` and `hba`, so CSV rows and SDF records have 16 columns instead of 13; the first 13 columns and their values are unchanged
+- `get_deprotections()` leaves out RDKit's Acetal/Ketal rule by default (21 of the 25 built-in rules, 43 rules in all); `get_deprotections(include_acetal_ketal=True)` and the new `ACETAL_KETAL_RULES` bring it back. The rule turns a ketal into an alcohol instead of the ketone (`O=C(O)C1CCC2(CC1)OCCO2` gave `O=C(O)C1CCC(O)CC1`) and opened ketals that are permanent ring systems, sometimes keeping the wrong fragment (2,2-dimethyl-1,3-benzodioxole and acetonide acids gave `CC(C)O`, losing the acid). This changes the default output of `deprotect_smiles()`, `deprotect()` and `react(deprotect=True)` for ketal-containing molecules
 
 ### Fixed
 

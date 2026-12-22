@@ -374,10 +374,11 @@ missing parent folders and logs a warning for a relative output path.
 
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
 that survive reaction conditions: enumerate with the protected building
-blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
-built-in RDKit `rdDeprotect` rules plus 22 custom rules. Three built-in amine
-rules are left out by default because they would also undo bonds formed by
-the enumerated reaction:
+blocks, then deprotect the products. `deprotect_smiles` uses 21 of the 25
+built-in RDKit `rdDeprotect` rules plus 22 custom rules. Four built-in rules
+are left out by default: three amine rules because they would also undo bonds
+formed by the enumerated reaction, and the Acetal/Ketal rule because it does
+not give back the carbonyl:
 
 * N-acetyl and N-benzoyl would cleave amides from `amide_coupling` with acetic
   or benzoic acid; use `get_deprotections(include_n_acyl=True)` to turn them
@@ -385,6 +386,11 @@ the enumerated reaction:
 * N-para-methoxyphenyl (PMP) would strip the 4-methoxyphenyl group from
   products of p-anisidine (e.g. `snar_amine` or Buchwald-Hartwig); use
   `get_deprotections(include_pmp=True)` to turn it back on.
+* Acetal/Ketal turns a ketal into an alcohol instead of the ketone
+  (`O=C(O)C1CCC2(CC1)OCCO2` becomes `O=C(O)C1CCC(O)CC1`) and opens ketals
+  that are permanent ring systems, sometimes keeping the wrong fragment
+  (2,2-dimethyl-1,3-benzodioxole and acetonide acids become `CC(C)O`); use
+  `get_deprotections(include_acetal_ketal=True)` to turn it back on.
 
 Bn, PMB and MOM on aromatic ring nitrogens are not removed by default either,
 because `sn2_nheterocycle` makes those N-alkyl azoles; use
@@ -450,8 +456,8 @@ for d in get_deprotections():
 
 #### Deprotection rules
 
-`get_deprotections()` returns these 44 rules in the order they are applied:
-the 22 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
+`get_deprotections()` returns these 43 rules in the order they are applied:
+the 22 custom rules first (Trt to Allyl), then the 21 built-in RDKit rules.
 Classes and full names are RDKit's `deprotection_class` and `full_name`
 (underscores shown as spaces).
 
@@ -500,15 +506,15 @@ Classes and full names are RDKit's `deprotection_class` and `full_name`
 | amine | `[NX3;H0,H1:1][#6](=O)-[#8]-[#6]-[#6]-1-c2ccccc2-c2ccccc-12>>[N:1]` | Fmoc | 9-fluorenylmethyloxycarbonyl |
 | amine | `[NX3;H0,H1;!$(NC=O):1][C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Bn | benzylamine |
 | amine | `[NX3;H0,H1:1][C;R0](=O)[O;R0][C;R0]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Cbz | carbobenzyloxy |
-| carbonyl | `[#6,#1:1][C:2]([#6,#1:3])([#8:4][#6])([#8][#6])>>[*:1][C:2]([*:3])[#8:4]` | Acetyl/Ketal | Acetal/Ketal |
 
-The three built-in RDKit rules that are off by default:
+The four built-in RDKit rules that are off by default:
 
 | Class | Reaction SMARTS | Abbreviation | Full name |
 | --- | --- | --- | --- |
 | amine | `[C;H3;R0][O;R0]c1[c;H1][c;H1][c]([NX3;H0,H1;!$(NC=O):1])[c;H1][c;H1]1>>[N:1]` | PMP | para-methoxyphenyl (`include_pmp=True`) |
 | amine | `[NX3;H0,H1:1]C(=O)c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Bz | benzoyl (`include_n_acyl=True`) |
 | amine | `[NX3;H0,H1:1][C;R0](=O)[C;H3]>>[N:1]` | Ac | acetamide (`include_n_acyl=True`) |
+| carbonyl | `[#6,#1:1][C:2]([#6,#1:3])([#8:4][#6])([#8][#6])>>[*:1][C:2]([*:3])[#8:4]` | Acetyl/Ketal | Acetal/Ketal (`include_acetal_ketal=True`) |
 
 The three custom aromatic-N alkyl rules that are opt-in with
 `get_deprotections(include_aromatic_n_alkyl=True)` (`AROMATIC_N_ALKYL_RULES`).

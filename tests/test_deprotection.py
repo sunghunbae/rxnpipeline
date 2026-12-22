@@ -17,11 +17,38 @@ def canon(smi: str) -> str:
 def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
-    assert len(builtin_only) == 22  # 25 built-in minus N-Ac, N-Bz and N-PMP
-    assert len(full) == 22 + 22
+    assert len(builtin_only) == 21  # 25 built-in minus N-Ac, N-Bz, N-PMP and Acetal/Ketal
+    assert len(full) == 22 + 21
     # Custom rules first (for ordering), built-in after.
     for a, b in zip(full[22:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
+
+
+# Ketals the built-in Acetal/Ketal rule damages: an alcohol instead of the
+# ketone, or the wrong fragment kept (the acid is lost).
+KETAL_CASES = [
+    ("O=C(O)C1CCC2(CC1)OCCO2", "O=C(O)C1CCC(O)CC1"),  # ethylene ketal -> alcohol
+    ("CC1(C)Oc2ccc(C(=O)O)cc2O1", "CC(C)O"),  # 2,2-dimethylbenzodioxole acid
+    ("CC1(C)OCC(CC(=O)O)O1", "CC(C)O"),  # acetonide acid
+]
+
+
+@pytest.mark.parametrize(("ketal", "damaged"), KETAL_CASES)
+def test_acetal_ketal_rule_is_opt_in(ketal, damaged):
+    from rxnpipeline import ACETAL_KETAL_RULES
+
+    def keys(rules):
+        return {(d.deprotection_class, d.abbreviation) for d in rules}
+
+    assert {("carbonyl", "Acetyl/Ketal")} == ACETAL_KETAL_RULES  # RDKit's spelling
+    assert not keys(get_deprotections()) & ACETAL_KETAL_RULES
+    assert not keys(get_deprotections(include_custom=False)) & ACETAL_KETAL_RULES
+    opted_in = get_deprotections(include_acetal_ketal=True)
+    assert keys(opted_in) >= ACETAL_KETAL_RULES
+    assert len(opted_in) == len(get_deprotections()) + 1
+    # default: the ketal is left alone; opted in: RDKit's rule damages it
+    assert deprotect_smiles(ketal) == canon(ketal)
+    assert deprotect_smiles(ketal, opted_in) == canon(damaged)
 
 
 def test_n_acyl_rules_excluded_by_default_and_opt_in():
@@ -35,9 +62,11 @@ def test_n_acyl_rules_excluded_by_default_and_opt_in():
     assert {("amine", "Ac"), ("amine", "Bz")} == N_ACYL_RULES
     assert not keys(get_deprotections()) & N_ACYL_RULES
     with_acyl = get_deprotections(include_custom=False, include_n_acyl=True)
-    assert len(with_acyl) == 24
+    assert len(with_acyl) == 23
     assert keys(with_acyl) >= N_ACYL_RULES
-    everything = get_deprotections(include_custom=False, include_n_acyl=True, include_pmp=True)
+    everything = get_deprotections(
+        include_custom=False, include_n_acyl=True, include_pmp=True, include_acetal_ketal=True
+    )
     assert len(everything) == len(rdDeprotect.GetDeprotections()) == 25
     # O-acyl (ester) rules with the same abbreviations are kept
     assert {("alcohol", "Ac"), ("alcohol", "Bz")} <= keys(get_deprotections())
@@ -67,7 +96,7 @@ def test_pmp_rule_excluded_by_default_and_opt_in():
     assert {("amine", "PMP")} == PMP_RULES
     assert not keys(get_deprotections()) & PMP_RULES
     with_pmp = get_deprotections(include_custom=False, include_pmp=True)
-    assert len(with_pmp) == 23
+    assert len(with_pmp) == 22
     assert keys(with_pmp) >= PMP_RULES
     assert not keys(with_pmp) & N_ACYL_RULES  # the two flags are independent
     # PMB (4-methoxybenzyl) rules are not affected
@@ -314,10 +343,10 @@ def test_aromatic_n_alkyl_rules_opt_in(protected, expected):
     from rxnpipeline import AROMATIC_N_ALKYL_RULES
 
     rules = get_deprotections(include_aromatic_n_alkyl=True)
-    assert len(rules) == 22 + 3 + 22
+    assert len(rules) == 22 + 3 + 21
     assert {d.full_name for d in rules[22:25]} == AROMATIC_N_ALKYL_RULES
     # ignored without the custom rules
-    assert len(get_deprotections(include_custom=False, include_aromatic_n_alkyl=True)) == 22
+    assert len(get_deprotections(include_custom=False, include_aromatic_n_alkyl=True)) == 21
     out = deprotect_smiles(protected, rules)
     assert out is not None
     assert canon(out) == canon(expected)

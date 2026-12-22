@@ -9,7 +9,7 @@ Use :func:`deprotect_smiles` as a **post-enumeration** step: enumerate
 reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
-The default rule set combines 22 of the 25 built-in RDKit ``rdDeprotect``
+The default rule set combines 21 of the 25 built-in RDKit ``rdDeprotect``
 rules with 22 custom rules for thiol, carboxylic-acid ester, additional amine
 (including SEM, Boc, Cbz, Ts, Fmoc, Alloc, Troc, Trt and THP on aromatic ring
 nitrogens, which get their N-H back) and additional alcohol protecting groups
@@ -17,9 +17,9 @@ that are common in vendor catalogues.  Bn, PMB and MOM on aromatic ring
 nitrogens are opt-in (``get_deprotections(include_aromatic_n_alkyl=True)``)
 because the ``sn2_nheterocycle`` reaction forms the same N-alkyl azoles.
 
-Three built-in amine rules are left out by default because, after
-enumeration, they cannot tell a protecting group from a bond that the
-reaction has just formed:
+Four built-in rules are left out by default.  Three amine rules cannot,
+after enumeration, tell a protecting group from a bond that the reaction has
+just formed, and the Acetal/Ketal rule does not give back the carbonyl:
 
 * N-acetyl (``Ac``) and N-benzoyl (``Bz``) would undo ``amide_coupling``
   products made from acetic or benzoic acids (``CCNC(C)=O`` would become
@@ -28,8 +28,14 @@ reaction has just formed:
   p-anisidine and other N-(4-methoxyphenyl) amines, e.g. after ``snar_amine``
   or Buchwald-Hartwig amination (``COc1ccc(Nc2ccccn2)cc1`` would become
   ``Nc1ccccn1``).  Use ``get_deprotections(include_pmp=True)`` to get it back.
+* Acetal/Ketal (``carbonyl`` class) turns a ketal into an alcohol, not a
+  ketone, keeps whichever fragment its SMARTS maps, and also opens ketals
+  that are permanent ring systems: ``O=C(O)C1CCC2(CC1)OCCO2`` becomes
+  ``O=C(O)C1CCC(O)CC1``, and 2,2-dimethyl-1,3-benzodioxole and acetonide
+  acids become ``CC(C)O``, losing the acid.  Use
+  ``get_deprotections(include_acetal_ketal=True)`` to get it back.
 
-In building blocks these groups are also usually permanent substituents
+In building blocks the amine groups are also usually permanent substituents
 rather than protecting groups.
 
 Example::
@@ -249,12 +255,19 @@ N_ACYL_RULES: frozenset[tuple[str, str]] = frozenset({("amine", "Ac"), ("amine",
 # formed by SNAr, Buchwald-Hartwig, reductive amination, ...).
 PMP_RULES: frozenset[tuple[str, str]] = frozenset({("amine", "PMP")})
 
+# Built-in Acetal/Ketal rule (RDKit's abbreviation is spelled "Acetyl/Ketal").
+# Its product keeps one C-O single bond, so it gives an alcohol instead of the
+# carbonyl, and it opens permanent ketal rings (benzodioxoles, spiroketals,
+# acetonides), sometimes keeping the wrong fragment.
+ACETAL_KETAL_RULES: frozenset[tuple[str, str]] = frozenset({("carbonyl", "Acetyl/Ketal")})
+
 
 def get_deprotections(
     include_custom: bool = True,
     include_n_acyl: bool = False,
     include_pmp: bool = False,
     include_aromatic_n_alkyl: bool = False,
+    include_acetal_ketal: bool = False,
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
@@ -287,20 +300,28 @@ def get_deprotections(
         because they also undo ``sn2_nheterocycle`` products made from
         benzyl, PMB and MOM halides, and N-benzyl azoles in building blocks
         are often permanent.  Ignored when *include_custom* is False.
+    include_acetal_ketal : bool, default False
+        Keep RDKit's Acetal/Ketal rule (:data:`ACETAL_KETAL_RULES`).  It is
+        off by default because it gives an alcohol instead of the carbonyl
+        and opens ketals that are permanent ring systems, e.g.
+        2,2-dimethyl-1,3-benzodioxole and acetonide acids become
+        ``CC(C)O``.
 
     Returns
     -------
     list[rdDeprotect.DeprotectData]
-        22 built-in rules by default, plus 2 with ``include_n_acyl=True``
-        and 1 with ``include_pmp=True`` (25 with both); plus 22 custom rules
-        when *include_custom* is True, and 3 more with
-        ``include_aromatic_n_alkyl=True``.
+        21 built-in rules by default, plus 2 with ``include_n_acyl=True``,
+        1 with ``include_pmp=True`` and 1 with ``include_acetal_ketal=True``
+        (25 with all three); plus 22 custom rules when *include_custom* is
+        True, and 3 more with ``include_aromatic_n_alkyl=True``.
     """
     excluded: set[tuple[str, str]] = set()
     if not include_n_acyl:
         excluded |= N_ACYL_RULES
     if not include_pmp:
         excluded |= PMP_RULES
+    if not include_acetal_ketal:
+        excluded |= ACETAL_KETAL_RULES
     builtin = [
         d
         for d in rdDeprotect.GetDeprotections()
@@ -389,7 +410,7 @@ def _predeprotect_and_cap(
 
     Returns the original *smiles* unchanged when no rule fires, or (with a
     warning) when the deprotected structure is not a valid molecule, e.g.
-    RDKit's Acetal/Ketal rule opening a 2-alkoxychromane breaks the benzene
+    RDKit's opt-in Acetal/Ketal rule opening a 2-alkoxychromane breaks the benzene
     ring (``non-ring atom marked aromatic``); :func:`deprotect_smiles`
     rejects the same structures.  An unparseable *smiles*, or an RDKit error
     while deprotecting or capping, is logged with the SMILES and *smiles* is
@@ -504,6 +525,7 @@ __all__ = [
     "AROMATIC_N_ALKYL_RULES",
     "N_ACYL_RULES",
     "PMP_RULES",
+    "ACETAL_KETAL_RULES",
     "deprotect_smiles",
     "get_deprotections",
 ]
