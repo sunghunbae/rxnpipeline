@@ -1571,3 +1571,28 @@ def test_append_smiles_warning_shows_unparseable_smiles(tmp_path, caplog):
         lib = BBLibrary().append_smiles(smi)
     assert lib.get_library() == {"CCN": "amine"}
     assert "Skipping line 2 ('C1CC') in" in caplog.text
+
+
+@pytest.mark.parametrize("acids_side", ["library", "partner"])
+def test_react_deprotect_merged_bbs_keep_their_own_smiles(acids_side, caplog):
+    # Boc- and Cbz-protected forms of one acid cap to the same molecule and are
+    # merged; the record must name the first BB *and* carry that BB's SMILES
+    # (the bug paired the first name with the last BB's SMILES).
+    boc = Chem.CanonSmiles("OC(=O)c1ccc(CN2CCN(C(=O)OC(C)(C)C)CC2)cc1")
+    cbz = Chem.CanonSmiles("OC(=O)c1ccc(CN2CCN(C(=O)OCc3ccccc3)CC2)cc1")
+    plain = Chem.CanonSmiles("OC(=O)c1ccc(Cl)cc1")
+    acids = BBLibrary.from_dict({boc: "ACID_BOC", cbz: "ACID_CBZ", plain: "ACID_PLAIN"})
+    amine = BBLibrary.from_dict({"NCC1CC1": "AMINE"})
+    library, partner = (acids, amine) if acids_side == "library" else (amine, acids)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(library, progress=False).react(
+            partner, reaction_list=AMIDE, deprotect=True
+        )
+    merged = "1 + 0" if acids_side == "library" else "0 + 1"
+    assert f"pre-deprotect merged {merged} duplicate capped molecules" in caplog.text
+    side = "a" if acids_side == "library" else "b"
+    acid_of = {
+        getattr(r, f"reactant_{side}_name"): getattr(r, f"reactant_{side}") for r in p.records
+    }
+    assert acid_of == {"ACID_BOC": boc, "ACID_PLAIN": plain}
+    assert len(p) == 2

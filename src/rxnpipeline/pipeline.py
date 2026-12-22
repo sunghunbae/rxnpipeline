@@ -987,27 +987,30 @@ class ReactionPipeline:
         library_b = dict(partner)
 
         # -- pre-deprotect & cap -------------------------------------------
-        cap_map_a: dict[str, str] = {}  # capped -> original
+        # capped -> original; the original is the first BB that gave the capped
+        # SMILES, the same BB whose name the capped molecule keeps, so records
+        # pair each name with its own SMILES.
+        cap_map_a: dict[str, str] = {}
         cap_map_b: dict[str, str] = {}
         if deprotect:
             capped_a: dict[str, str] = {}  # capped_smi -> name
             n_merged_a = 0
             for smi, name in library_a.items():
                 capped = _predeprotect_and_cap(smi, dp_rules)  # type: ignore[arg-type]
-                cap_map_a[capped] = smi
                 if capped in capped_a:
                     n_merged_a += 1
                     continue
                 capped_a[capped] = name
+                cap_map_a[capped] = smi
             capped_b: dict[str, str] = {}
             n_merged_b = 0
             for smi, name in library_b.items():
                 capped = _predeprotect_and_cap(smi, dp_rules)  # type: ignore[arg-type]
-                cap_map_b[capped] = smi
                 if capped in capped_b:
                     n_merged_b += 1
                     continue
                 capped_b[capped] = name
+                cap_map_b[capped] = smi
             if n_merged_a or n_merged_b:
                 logger.info(
                     "%s: pre-deprotect merged %d + %d duplicate capped molecules",

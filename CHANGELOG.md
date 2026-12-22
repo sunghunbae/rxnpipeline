@@ -12,6 +12,10 @@ This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1
 
 - `PROPERTY_COLUMNS` and `CSV_COLUMNS` end with `logp`, `hbd` and `hba`, so CSV rows and SDF records have 16 columns instead of 13; the first 13 columns and their values are unchanged
 
+### Fixed
+
+- `react(deprotect=True)`: when building blocks were merged because they gave the same deprotected (capped) molecule, e.g. the Boc- and Cbz-protected forms of one acid, the records kept the first building block's name but the SMILES of the last one, so `reactant_a`/`reactant_b` and their `*_name` columns could disagree. The records now carry the SMILES of the building block whose name they show; products were not affected
+
 ## [0.1.0] - Unreleased
 
 First release as a separate add-on package. These features were first written
