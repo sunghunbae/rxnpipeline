@@ -930,6 +930,84 @@ def test_write_sdf_keeps_unparseable_records(tmp_path, caplog):
     assert "properties missing for 1 of 2 records" in caplog.text
 
 
+def sdwriter_reference(p: ReactionPipeline, path: Path, properties: bool = True) -> None:
+    """The file the former Chem.SDWriter-based write_sdf wrote for *p*."""
+    rows = p._output_rows(properties, None, False, "reference")
+    with Chem.SDWriter(str(path)) as writer:
+        writer.SetProps(list(CSV_COLUMNS))
+        for r, values in rows:
+            parsed = Chem.MolFromSmiles(r.final)
+            mol = Chem.Mol(parsed) if parsed is not None else Chem.Mol()
+            mol.SetProp("_Name", r.name)
+            for column, value in zip(CSV_COLUMNS, values, strict=True):
+                mol.SetProp(column, str(value))
+            writer.write(mol)
+
+
+@pytest.mark.parametrize("properties", [True, False])
+@pytest.mark.parametrize("n_cores", [1, 2])
+def test_write_sdf_is_byte_identical_to_sdwriter(acids, amines, tmp_path, properties, n_cores):
+    library = {
+        "C[C@H](N)C(=O)O": "L-Ala",
+        "F/C=C/Cl": "E-alkene",
+        "C[N+](C)(C)C.[Cl-]": "salt",
+        "OC1=CC=CC=C1": "phénol",  # non-ASCII name
+        "c1ccccc1": "benzene",
+    }
+    p = ReactionPipeline(library, progress=False).pipe(lambda lib: {**lib, "C1CC": "bad"}, "inject")
+    q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).deprotect()
+    for name, pipeline in (("lib", p), ("rxn", q)):
+        pipeline.write_sdf(tmp_path / f"{name}.sdf", properties=properties, n_cores=n_cores)
+        sdwriter_reference(pipeline, tmp_path / f"{name}_ref.sdf", properties)
+        assert (tmp_path / f"{name}.sdf").read_bytes() == (
+            tmp_path / f"{name}_ref.sdf"
+        ).read_bytes()
+
+
+def test_molblocks_are_cached_across_writes_and_steps(acids, amines, monkeypatch, tmp_path, caplog):
+    computed: list[list[str]] = []
+    real = pipeline_mod._molblocks_of
+
+    def spy(smiles, **kwargs):
+        computed.append(list(smiles))
+        return real(smiles, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "_molblocks_of", spy)
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    finals = list(dict.fromkeys(r.final for r in p.records))
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.write_sdf(tmp_path / "a.sdf").write_sdf(tmp_path / "b.sdf")
+    assert computed == [finals]
+    assert f"write_sdf molblocks: all {len(finals)} structures cached" in caplog.text
+    assert (tmp_path / "a.sdf").read_bytes() == (tmp_path / "b.sdf").read_bytes()
+    # derived pipelines share the cache; deprotection only adds the new structures
+    d = p.deprotect().unique()
+    d.write_sdf(tmp_path / "d.sdf")
+    assert set(computed[1]) == {r.final for r in d.records} - set(finals) and computed[1]
+    d.filter(lambda s, n: True, name="all").write_sdf(tmp_path / "e.sdf")
+    assert len(computed) == 2
+
+
+def test_write_sdf_molblock_failure_names_smiles(monkeypatch, tmp_path, caplog):
+    real = Chem.MolToMolBlock
+
+    def flaky(mol, *args, **kwargs):
+        if mol.GetNumAtoms() == 3:
+            raise RuntimeError("no layout")
+        return real(mol, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod.Chem, "MolToMolBlock", flaky)
+    p = ReactionPipeline({"CCO": "EtOH", "CCCC": "butane"}, progress=False)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p.write_sdf(tmp_path / "x.sdf")
+    mols = list(Chem.SDMolSupplier(str(tmp_path / "x.sdf")))
+    assert [m.GetNumAtoms() for m in mols] == [0, 4]
+    assert "Molblock failed for CCO (written as an empty molecule): RuntimeError: no layout" in (
+        caplog.text
+    )
+    assert "1 of 2 records have an unparseable structure" in caplog.text
+
+
 def test_write_sdf_directory_path_raises(tmp_path):
     with pytest.raises(IsADirectoryError):
         ReactionPipeline({"CCO": "EtOH"}).write_sdf(tmp_path)

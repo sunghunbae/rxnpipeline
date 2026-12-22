@@ -81,7 +81,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Descriptors, rdMolDescriptors
@@ -145,7 +145,14 @@ PropertyValues = list[float | int | str]
 _KeyCache = dict[str, tuple[Keys, Keys]]
 # Property cache shared by a pipeline and the pipelines derived from it: smiles -> values
 _PropertyCache = dict[str, PropertyValues]
+# Molblock cache, shared the same way: smiles -> V2000 block without its title line, or
+# None if the structure cannot be written (an empty molecule is written instead)
+_MolblockCache = dict[str, str | None]
+# V2000 block of an empty molecule, without its title line
+_EMPTY_MOLBLOCK: str = Chem.MolToMolBlock(Chem.Mol()).split("\n", 1)[1]
 _UNCHECKED: tuple[Keys, Keys] = (frozenset(), frozenset())
+
+R = TypeVar("R")
 
 
 def compute_properties(smiles: str) -> list[float | int | str]:
@@ -194,6 +201,31 @@ def _properties_chunk(smiles: list[str]) -> list[tuple[PropertyValues, str | Non
     return [_properties(s) for s in smiles]
 
 
+def _molblock(smiles: str) -> tuple[str | None, str | None]:
+    """V2000 block of *smiles* without its title line, and a warning message if it failed.
+
+    The molecule has no conformer, so ``MolToMolBlock`` computes the same 2D
+    layout that ``Chem.SDWriter`` would.  An unparseable SMILES gives
+    ``(None, None)``: :meth:`ReactionPipeline.write_sdf` counts those itself.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None, None
+    try:
+        block = Chem.MolToMolBlock(mol)
+    except Exception as exc:  # RDKit errors are untyped; reported with the SMILES, never silent
+        return (
+            None,
+            f"Molblock failed for {smiles} (written as an empty molecule): {_exc_text(exc)}",
+        )
+    return block.split("\n", 1)[1], None
+
+
+def _molblocks_chunk(smiles: list[str]) -> list[tuple[str | None, str | None]]:
+    """Worker function: :func:`_molblock` of each SMILES (warnings go back to the caller)."""
+    return [_molblock(s) for s in smiles]
+
+
 def _properties_of(
     smiles: list[str], *, n_cores: int, progress: bool, desc: str
 ) -> dict[str, PropertyValues]:
@@ -202,15 +234,36 @@ def _properties_of(
     Warnings for structures whose properties fail are logged here, in the
     calling process.
     """
+    return _per_structure(_properties_chunk, smiles, n_cores=n_cores, progress=progress, desc=desc)
+
+
+def _molblocks_of(
+    smiles: list[str], *, n_cores: int, progress: bool, desc: str
+) -> dict[str, str | None]:
+    """``{smiles: molblock}`` (see :func:`_molblock`), in a process pool when ``n_cores > 1``."""
+    return _per_structure(_molblocks_chunk, smiles, n_cores=n_cores, progress=progress, desc=desc)
+
+
+def _per_structure(
+    chunk_fn: Callable[[list[str]], list[tuple[R, str | None]]],
+    smiles: list[str],
+    *,
+    n_cores: int,
+    progress: bool,
+    desc: str,
+) -> dict[str, R]:
+    """``{smiles: value}`` from *chunk_fn*, run on chunks of *smiles* in order.
+
+    Workers receive only SMILES.  Each result is ``(value, warning or None)``;
+    warnings are logged here, in the calling process.
+    """
     n_workers = _resolve_n_cores(n_cores)
     size = _task_size(len(smiles), n_workers, max_size=2000)
     tasks = [smiles[i : i + size] for i in range(0, len(smiles), size)]
-    out: dict[str, PropertyValues] = {}
+    out: dict[str, R] = {}
     start = time.perf_counter()
     with tqdm(total=len(smiles), desc=desc, unit="mol", disable=not progress) as bar:
-        for chunk, results in zip(
-            tasks, _map_in_order(_properties_chunk, tasks, n_workers), strict=True
-        ):
+        for chunk, results in zip(tasks, _map_in_order(chunk_fn, tasks, n_workers), strict=True):
             for smi, (values, problem) in zip(chunk, results, strict=True):
                 if problem:
                     logger.warning("%s", problem)
@@ -588,6 +641,8 @@ class ReactionPipeline:
         # Properties depend on the structure only, so one cache serves this pipeline and
         # every pipeline derived from it; it never changes what any step returns or writes.
         self._properties: _PropertyCache = {}
+        # The same for the SDF molblocks (about 1-3 kB per structure).
+        self._molblocks: _MolblockCache = {}
         self._n_cores = n_cores
         self._progress = progress
 
@@ -625,6 +680,7 @@ class ReactionPipeline:
         new._history = (*self._history, step)
         new._keys = self._keys if keys is None else keys
         new._properties = self._properties  # shared: values depend on the structure only
+        new._molblocks = self._molblocks  # shared for the same reason
         new._n_cores = self._n_cores
         new._progress = self._progress
         logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
@@ -1281,10 +1337,18 @@ class ReactionPipeline:
 
         The records are the same as the rows of :meth:`write_csv`.  Each
         molecule is the final (deprotected) structure with 2D coordinates
-        (computed by RDKit's SDF writer), its title line is the compound
+        (the layout ``Chem.SDWriter`` gives), its title line is the compound
         name, and it carries every column of :data:`CSV_COLUMNS` as an SD
         property, in that order and with the same values as the CSV file
-        (empty columns are written as empty properties).
+        (empty columns are written as empty properties).  The file is
+        byte-identical to writing the records with ``Chem.SDWriter``.
+
+        The molblock of each final structure is computed once (in a process
+        pool when ``n_cores > 1``) and cached like the properties, for this
+        pipeline and every pipeline derived from the same start, so writing
+        again, also after :meth:`filter`, :meth:`unique` or another step,
+        only computes structures not seen before.  The cache holds about
+        1-3 kB per structure.
 
         Parameters
         ----------
@@ -1296,7 +1360,8 @@ class ReactionPipeline:
             structure, reusing values cached by an earlier :meth:`write_csv`
             or :meth:`write_sdf`.  If False those properties are left empty.
         n_cores, progress : optional
-            As in :meth:`write_csv`.
+            Worker processes and progress bars for the properties and
+            molblocks; defaults as in :meth:`write_csv`.
 
         Returns
         -------
@@ -1311,22 +1376,47 @@ class ReactionPipeline:
         """
         out = _prepare_output(path)
         n_rows = n_prop_failed = n_bad_mol = 0
-        mol_cache: dict[str, Chem.Mol | None] = {}
+        structures = (
+            list(dict.fromkeys(r.final for r in self._records))
+            if self._records
+            else list(self._library)
+        )
+        blocks = self._molblocks
+        missing = [s for s in structures if s not in blocks]
+        desc = "write_sdf molblocks"
+        if missing:
+            logger.info(
+                "%s: computing %d structures (%d cached)",
+                desc,
+                len(missing),
+                len(structures) - len(missing),
+            )
+            blocks.update(
+                _molblocks_of(
+                    missing,
+                    n_cores=self._n_cores if n_cores is None else n_cores,
+                    progress=self._progress if progress is None else progress,
+                    desc=desc,
+                )
+            )
+        else:
+            logger.info("%s: all %d structures cached", desc, len(structures))
         rows = self._output_rows(properties, n_cores, progress, "write_sdf properties")
-        with Chem.SDWriter(str(out)) as writer:
-            writer.SetProps(list(CSV_COLUMNS))  # only these SD properties, in this order
+        # The text Chem.SDWriter writes: title line, molblock, then every column as
+        # ">  <column>  (record number) " with its value, and "$$$$".
+        with out.open("w", encoding="utf-8", newline="\n") as fh:
             for r, values in rows:
-                if r.final not in mol_cache:
-                    mol_cache[r.final] = Chem.MolFromSmiles(r.final)
-                cached = mol_cache[r.final]
-                if cached is None:
-                    n_bad_mol += 1
-                mol = Chem.Mol(cached) if cached is not None else Chem.Mol()
-                mol.SetProp("_Name", r.name)
-                for column, value in zip(CSV_COLUMNS, values, strict=True):
-                    mol.SetProp(column, str(value))
-                writer.write(mol)
                 n_rows += 1
+                block = blocks[r.final]
+                if block is None:
+                    n_bad_mol += 1
+                    block = _EMPTY_MOLBLOCK
+                fh.write(f"{r.name}\n{block}")
+                fh.writelines(
+                    f">  <{column}>  ({n_rows}) \n{value}\n\n"
+                    for column, value in zip(CSV_COLUMNS, values, strict=True)
+                )
+                fh.write("$$$$\n")
                 n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
         if n_bad_mol:
             logger.warning(
