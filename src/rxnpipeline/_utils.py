@@ -16,6 +16,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
 
+from rdkit import Chem
+from rdkit.rdBase import BlockLogs
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -36,6 +39,21 @@ def _prepare_output(path: str | Path) -> Path:
         raise IsADirectoryError(f"Output path is a directory, expected a file: {p}")
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _smiles_problem(smiles: str) -> str | None:
+    """None if RDKit parses *smiles*, otherwise why it does not (RDKit's own log is muted)."""
+    with BlockLogs():
+        if Chem.MolFromSmiles(smiles) is not None:
+            return None
+        mol = Chem.MolFromSmiles(smiles, sanitize=False)
+        if mol is None:
+            return "not a readable SMILES"
+        try:
+            Chem.SanitizeMol(mol)
+        except Exception as exc:  # RDKit sanitization errors are untyped; returned, never silent
+            return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    return "RDKit cannot parse it"
 
 
 def _resolve_n_cores(n_cores: int) -> int:

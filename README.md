@@ -375,7 +375,7 @@ missing parent folders and logs a warning for a relative output path.
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
 that survive reaction conditions: enumerate with the protected building
 blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
-built-in RDKit `rdDeprotect` rules plus 13 custom rules. Three built-in amine
+built-in RDKit `rdDeprotect` rules plus 18 custom rules. Three built-in amine
 rules are left out by default because they would also undo bonds formed by
 the enumerated reaction:
 
@@ -386,28 +386,93 @@ the enumerated reaction:
   products of p-anisidine (e.g. `snar_amine` or Buchwald-Hartwig); use
   `get_deprotections(include_pmp=True)` to turn it back on.
 
-```python
-from smartreact import ReactionEnumerator
-from rxnpipeline import deprotect_smiles, get_deprotections
+The simplest way is to pass `deprotect=True` to `react()`.  Each building
+block is deprotected before enumeration, and the freed sites are temporarily
+capped with an inert `[Xe]` atom so they cannot participate in the reaction.
+After enumeration the caps are removed and the hydrogens restored.
+Stereochemistry (R/S and E/Z) is preserved.
 
-with ReactionEnumerator(n_cores=1) as enumerator:
-    results = enumerator.enumerate_pair(
-        "O=C(OC(C)(C)C)Nc1ccc(Br)nc1",  # Boc-protected amine + aryl bromide
-        "c1ccc(B(O)O)cc1",               # phenylboronic acid
-    )
-for r in results:
-    print(r.reaction_name, [deprotect_smiles(p) for p in r.products])
+```python
+from rxnpipeline import ReactionPipeline
+
+result = (
+    ReactionPipeline({"OC(=O)c1ccc(NC(=O)OC(C)(C)C)cc1": "BocAA"})
+    .react({"CO": "MeOH"}, reaction_list="all", deprotect=True)
+)
+# The methyl ester formed by esterification is kept;
+# Boc is removed and the amine freed — no separate .deprotect() needed.
+```
+
+Without `deprotect=True`, use `deprotect_smiles` or the `.deprotect()` method
+after `react()`.  This applies deprotection to the products, which can
+occasionally undo a bond the reaction just formed (e.g. the methyl-ester
+rule hydrolysing an esterification product).  `deprotect=True` avoids this
+by construction.
+
+```python
+from rxnpipeline import deprotect_smiles, get_deprotections
 
 for d in get_deprotections():
     print(d.deprotection_class, d.abbreviation, d.full_name)
 ```
 
-| Class | Custom groups |
-| --- | --- |
-| Thiol | Trt (trityl), Acm (acetamidomethyl), StBu (tert-butylthio), PMB |
-| Acid (ester) | tBu, Me, Et, Bn (skips carbamates like Boc/Cbz) |
-| Amine | Alloc (allyloxycarbonyl), Ns (nosyl), Troc |
-| Alcohol | TBDPS (tert-butyldiphenylsilyl), Allyl |
+#### Deprotection rules
+
+`get_deprotections()` returns these 40 rules in the order they are applied:
+the 18 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
+Classes and full names are RDKit's `deprotection_class` and `full_name`
+(underscores shown as spaces).
+
+| Class | Reaction SMARTS | Abbreviation | Full name |
+| --- | --- | --- | --- |
+| thiol | `c1ccc(C([S;H0:1])(c2ccccc2)c2ccccc2)cc1>>[S;H1:1]` | Trt | trityl thiol |
+| thiol | `[S;H0:1][C;H2]NC(=O)[C;H3]>>[S;H1:1]` | Acm | acetamidomethyl thiol |
+| thiol | `[S;H0:1]SC(C)(C)C>>[S;H1:1]` | StBu | tert-butylthio |
+| thiol | `COc1ccc(C[S;H0:1])cc1>>[S;H1:1]` | PMB | para-methoxybenzyl thiol |
+| acid | `[C;$(C(=O)[#6]):2][O;H0;R0:1][C;R0]([C;H3])([C;H3])[C;H3]>>[C:2][O;H1:1]` | tBu | tert-butyl ester |
+| acid | `[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H3;R0]>>[C:2][O;H1:1]` | Me | methyl ester |
+| acid | `[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H2;R0][C;H3]>>[C:2][O;H1:1]` | Et | ethyl ester |
+| acid | `[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H2;R0]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[C:2][O;H1:1]` | Bn | benzyl ester |
+| amine | `[NX3;H0,H1:1]C(=O)OCC=C>>[N:1]` | Alloc | allyloxycarbonyl |
+| amine | `[O-][N+](=O)c1ccccc1S(=O)(=O)[NX3;H0,H1:1]>>[N:1]` | Ns | 2-nitrobenzenesulfonyl |
+| amine | `[NX3;H0,H1:1]C(=O)OCC(Cl)(Cl)Cl>>[N:1]` | Troc | 2,2,2-trichloroethoxycarbonyl |
+| amine | `[n:1][C;H2]O[C;H2][C;H2][Si]([C;H3])([C;H3])[C;H3]>>[nH:1]` | SEM | trimethylsilylethoxymethyl aromatic N |
+| amine | `[n:1]C(=O)OC([C;H3])([C;H3])[C;H3]>>[nH:1]` | Boc | tert-butyloxycarbonyl aromatic N |
+| amine | `[n:1]C(=O)O[C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[nH:1]` | Cbz | carbobenzyloxy aromatic N |
+| amine | `[n:1]S(=O)(=O)c1[c;H1][c;H1]c([C;H3])[c;H1][c;H1]1>>[nH:1]` | Ts | tosyl aromatic N |
+| amine | `[n:1]C(=O)O[C;H2][C;H1]1c2ccccc2-c2ccccc21>>[nH:1]` | Fmoc | 9-fluorenylmethyloxycarbonyl aromatic N |
+| alcohol | `CC(C)([Si](c1ccccc1)(c1ccccc1)[O;H0:1])C>>[O;H1:1]` | TBDPS | tert-butyldiphenylsilyl |
+| alcohol | `[O;H0;R0;!$(OC(=O)[#7]):1][C;H2;R0]C=C>>[O;H1:1]` | Allyl | allyl ether |
+| alcohol | `CC(C)([Si](C)(C)[O;H0:1])C>>[O;H1:1]` | TBDMS | tert-butyldimethylsilyl |
+| alcohol | `COc1ccc(C([O;H0:1])(c2ccccc2)c2ccccc2)cc1>>[O;H1:1]` | MMT | methoxytrityl |
+| alcohol | `O1C([O;H0:1])[C;H2][C;H2][C;H2][C;H2]1>>[O;H1:1]` | THP | tetrahydropyranyl |
+| alcohol | `[C;H3][O;X2&R0][C;H2&R0][O;H0:1]>>[O;H1:1]` | MOM | methoxymethyl ether |
+| alcohol | `[C;R0][O;R0][C;R0][C;R0][O;R0][C;R0][O;X2:1]>>[O;H1:1]` | MEM | beta-Methoxyethoxymethyl ether |
+| alcohol | `[O;!$(*C(=O)):1][CH2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[O;H1:1]` | Bn | benzyl |
+| alcohol | `[O;H0&X2:1][Si]([C;H3])([C;H3])([C;H3])>>[O;H1:1]` | TMS | trimethylsilyl |
+| alcohol | `[O;H0:1]C(=O)c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[O;H1:1]` | Bz | benzoyl |
+| alcohol | `[O;H0:1][C;R0](=O)[C;R0]([C;H3])([C;H3])[C;H3]>>[O;H1:1]` | Piv | pivaloyl |
+| alcohol | `[O;H0:1][Si](C(C)C)(C(C)C)(C(C)C)>>[O;H1:1]` | TIPS | triisopropylsilyl |
+| alcohol | `[O;R0:1][C;R0](=O)[C;H3]>>[O:1]` | Ac | acetyl |
+| alcohol | `[c;H1]1[c;H1]c(O[C;H3])[c;H1][c;H1]c1[C;H2][O;D2&R0:1]>>[O;H1:1]` | PMB | para-methoxybenzyl ether |
+| alcohol | `c1ccc(C([NX3;H0,H1,H2:1])(c2ccccc2)c2ccccc2)cc1>>[N:1]` | Tr | triphenylmethyl |
+| amine | `O=C1[N;H0:1]C(c2[c;H1][c;H1][c;H1][c;H1]c21)=O>>[N:1]` | Phth | phthaloyl |
+| amine | `[#7:1]COCC[Si]([C;R0])([C;R0])[C;R0]>>[#7:1]` | SEM | trimethylsilylethoxymethyl |
+| amine | `[C;H3]c1[c;H1][c;H1]c(S(=O)(=O)[NX3;H0,H1;!$(NC=O):1])[c;H1][c;H1]1>>[N:1]` | Ts | tosyl |
+| amine | `[C;R0][C;R0]([C;R0])([O;R0][C;R0](=[O;R0])[NX3;H0,H1:1])C>>[N:1]` | Boc | tert-butyloxycarbonyl |
+| amine | `[N;H0,H1:1]C(=O)C(F)(F)F>>[N:1]` | TFA | trifluoroacetyl |
+| amine | `[NX3;H0,H1:1][#6](=O)-[#8]-[#6]-[#6]-1-c2ccccc2-c2ccccc-12>>[N:1]` | Fmoc | 9-fluorenylmethyloxycarbonyl |
+| amine | `[NX3;H0,H1;!$(NC=O):1][C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Bn | benzylamine |
+| amine | `[NX3;H0,H1:1][C;R0](=O)[O;R0][C;R0]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Cbz | carbobenzyloxy |
+| carbonyl | `[#6,#1:1][C:2]([#6,#1:3])([#8:4][#6])([#8][#6])>>[*:1][C:2]([*:3])[#8:4]` | Acetyl/Ketal | Acetal/Ketal |
+
+The three built-in RDKit rules that are off by default:
+
+| Class | Reaction SMARTS | Abbreviation | Full name |
+| --- | --- | --- | --- |
+| amine | `[C;H3;R0][O;R0]c1[c;H1][c;H1][c]([NX3;H0,H1;!$(NC=O):1])[c;H1][c;H1]1>>[N:1]` | PMP | para-methoxyphenyl (`include_pmp=True`) |
+| amine | `[NX3;H0,H1:1]C(=O)c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Bz | benzoyl (`include_n_acyl=True`) |
+| amine | `[NX3;H0,H1:1][C;R0](=O)[C;H3]>>[N:1]` | Ac | acetamide (`include_n_acyl=True`) |
 
 ### Multi-step pipelines
 
@@ -455,14 +520,14 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `write_csv()` and `write_sdf()` of this and every derived pipeline, and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
-| `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False` |
-| `deprotect(deprotections=None)` | Remove protecting groups from the library and the records |
+| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `write_csv()` and `write_sdf()` of this and every derived pipeline (`progress` also by `deprotect()`), and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
+| `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False`; products RDKit cannot parse (neither enumerator sanitizes its products) are dropped and logged with their reactants, reaction and the reason |
+| `deprotect(deprotections=None, *, progress=None)` | Remove protecting groups from the library and the records (each distinct structure once, with a progress bar); a structure whose deprotected form is not a valid molecule (e.g. SEM-pyrazole, which RDKit's SEM rule turns into `c1cnnc1`) keeps its original SMILES and is counted as failed |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
 | `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
-| `write_csv(path, *, properties=True, n_cores=None, progress=None)` | One row per product record, with molecular properties (computed once per structure, in parallel with `n_cores > 1`, with a progress bar) |
-| `write_sdf(path, *, properties=True, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property |
+| `write_csv(path, *, properties=True, n_cores=None, progress=None)` | One row per product record, with molecular properties (computed once per structure, in parallel with `n_cores > 1`, with a progress bar; cached, so later writes from this pipeline or one derived from it only compute new structures) |
+| `write_sdf(path, *, properties=True, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property; reuses properties cached by an earlier write |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 

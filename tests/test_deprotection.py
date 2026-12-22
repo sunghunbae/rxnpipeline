@@ -18,9 +18,9 @@ def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
     assert len(builtin_only) == 22  # 25 built-in minus N-Ac, N-Bz and N-PMP
-    assert len(full) == 13 + 22
+    assert len(full) == 18 + 22
     # Custom rules first (for ordering), built-in after.
-    for a, b in zip(full[13:], builtin_only, strict=True):
+    for a, b in zip(full[18:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
 
 
@@ -109,7 +109,7 @@ def test_post_enumeration_amide_coupling_keeps_amide():
 
 
 def test_custom_classes_cover_thiol_acid_amine_alcohol():
-    custom = get_deprotections(include_custom=True)[:13]
+    custom = get_deprotections(include_custom=True)[:18]
     classes = {d.deprotection_class for d in custom}
     assert classes == {"thiol", "acid", "amine", "alcohol"}
 
@@ -221,6 +221,53 @@ def test_post_enumeration_deprotect():
     assert not mol.HasSubstructMatch(Chem.MolFromSmarts("C(=O)OC(C)(C)C")), (
         "Boc should be removed post-enumeration"
     )
+
+
+@pytest.mark.parametrize(
+    "protected, expected",
+    [
+        ("C[Si](C)(C)CCOCn1cccn1", "c1cn[nH]c1"),  # SEM-pyrazole
+        ("C[Si](C)(C)CCOCn1ncc2ccccc21", "c1ccc2[nH]ncc2c1"),  # SEM-indazole
+        ("C[Si](C)(C)CCOCn1ccc2cccnc21", "c1cnc2[nH]ccc2c1"),  # SEM-7-azaindole
+        ("CC(C)(C)OC(=O)n1ccc2ccccc21", "c1ccc2[nH]ccc2c1"),  # Boc-indole
+        ("CC(C)(C)OC(=O)n1ccnc1", "c1c[nH]cn1"),  # Boc-imidazole
+        ("CC(C)(C)OC(=O)n1cccn1", "c1cn[nH]c1"),  # Boc-pyrazole
+        ("CC(C)(C)OC(=O)n1cnc2ccccc21", "c1ccc2[nH]cnc2c1"),  # Boc-benzimidazole
+        ("O=C(OCc1ccccc1)n1ccc2ccccc21", "c1ccc2[nH]ccc2c1"),  # Cbz-indole
+        ("O=C(OCc1ccccc1)n1cccn1", "c1cn[nH]c1"),  # Cbz-pyrazole
+        ("Cc1ccc(S(=O)(=O)n2ccc3ccccc32)cc1", "c1ccc2[nH]ccc2c1"),  # Ts-indole
+        ("Cc1ccc(S(=O)(=O)n2cccc2)cc1", "c1cc[nH]c1"),  # Ts-pyrrole
+        ("Cc1ccc(S(=O)(=O)n2ccnc2)cc1", "c1c[nH]cn1"),  # Ts-imidazole
+        ("Cc1ccc(S(=O)(=O)n2ccc3cccnc32)cc1", "c1cnc2[nH]ccc2c1"),  # Ts-7-azaindole
+        ("O=C(OCC1c2ccccc2-c2ccccc21)n1ccc2ccccc21", "c1ccc2[nH]ccc2c1"),  # Fmoc-indole
+        ("O=C(OCC1c2ccccc2-c2ccccc21)n1cccn1", "c1cn[nH]c1"),  # Fmoc-pyrazole
+        # Ts on ring N and a methyl ester in one molecule
+        ("COC(=O)c1ccc2c(c1)ccn2S(=O)(=O)c1ccc(C)cc1", "O=C(O)c1ccc2[nH]ccc2c1"),
+        # phenylsulfonyl (not tosyl) on ring N is kept
+        ("O=S(=O)(c1ccccc1)n1cccc1", "O=S(=O)(c1ccccc1)n1cccc1"),
+        # Alloc on ring N is kept, not cut by the allyl-ether rule to N-COOH
+        ("C=CCOC(=O)n1ccc2ccccc21", "C=CCOC(=O)n1ccc2ccccc21"),
+        # carbonates are not esters of a carboxylic acid: kept
+        ("COC(=O)OC", "COC(=O)OC"),
+        ("CCOC(=O)OCC", "CCOC(=O)OCC"),
+        # Boc on ring N and a tBu ester in one molecule
+        ("CC(C)(C)OC(=O)c1ccc2c(c1)ccn2C(=O)OC(C)(C)C", "O=C(O)c1ccc2[nH]ccc2c1"),
+        # methyl carbamate on ring N is not a protecting group here: kept, not N-COOH
+        ("COC(=O)n1ccc2ccccc21", "COC(=O)n1ccc2ccccc21"),
+        # aliphatic SEM, Boc and Cbz are unchanged by the new rules
+        ("C[Si](C)(C)CCOCN1CCCCC1", "C1CCNCC1"),
+        ("CC(C)(C)OC(=O)N1CCNCC1", "C1CNCCN1"),
+        ("O=C(OCc1ccccc1)N1CCCCC1", "C1CCNCC1"),
+        # aliphatic Ts and Fmoc are still removed by the RDKit rules
+        ("Cc1ccc(S(=O)(=O)N2CCCC2)cc1", "C1CCNC1"),
+        ("O=C(NCCO)OCC1c2ccccc2-c2ccccc21", "NCCO"),
+    ],
+)
+def test_aromatic_n_protecting_groups_restore_nh(protected, expected):
+    out = deprotect_smiles(protected)
+    assert out is not None
+    assert Chem.MolFromSmiles(out) is not None
+    assert canon(out) == canon(expected)
 
 
 def test_module_import_standalone():

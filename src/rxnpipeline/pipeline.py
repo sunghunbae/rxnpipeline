@@ -89,11 +89,22 @@ from smartreact import ReactionEnumerator, ReactionResult
 from tqdm.auto import tqdm
 
 from ._keys import Keys, all_categories, compute_keys, needed_categories
-from ._utils import _map_in_order, _prepare_output, _resolve_n_cores, _task_size
+from ._utils import (
+    _map_in_order,
+    _prepare_output,
+    _resolve_n_cores,
+    _smiles_problem,
+    _task_size,
+)
 from .buildingblock import BBLibrary
 from .catalog import available_reactions
 from .custom import CustomReactionEnumerator
-from .deprotection import deprotect_smiles, get_deprotections
+from .deprotection import (
+    _predeprotect_and_cap,
+    _uncap_smiles,
+    deprotect_smiles,
+    get_deprotections,
+)
 
 __all__ = [
     "CSV_COLUMNS",
@@ -131,6 +142,8 @@ PropertyValues = list[float | int | str]
 
 # Key cache of a pipeline: smiles -> (keys found, categories checked)
 _KeyCache = dict[str, tuple[Keys, Keys]]
+# Property cache shared by a pipeline and the pipelines derived from it: smiles -> values
+_PropertyCache = dict[str, PropertyValues]
 _UNCHECKED: tuple[Keys, Keys] = (frozenset(), frozenset())
 
 
@@ -476,7 +489,8 @@ class ReactionPipeline:
         accept ``n_cores=`` to override it for one call.  Results do not
         depend on *n_cores*.
     progress : bool, default True
-        Show progress bars (``tqdm``) in those steps; each accepts
+        Show progress bars (``tqdm``) in those steps and in
+        :meth:`deprotect` (which runs in this process); each accepts
         ``progress=`` to override it.
 
     Examples
@@ -538,6 +552,9 @@ class ReactionPipeline:
         self._records: tuple[ProductRecord, ...] = ()
         self._history: tuple[str, ...] = ()
         self._keys: _KeyCache = keys
+        # Properties depend on the structure only, so one cache serves this pipeline and
+        # every pipeline derived from it; it never changes what any step returns or writes.
+        self._properties: _PropertyCache = {}
         self._n_cores = n_cores
         self._progress = progress
 
@@ -574,6 +591,7 @@ class ReactionPipeline:
         new._records = records
         new._history = (*self._history, step)
         new._keys = self._keys if keys is None else keys
+        new._properties = self._properties  # shared: values depend on the structure only
         new._n_cores = self._n_cores
         new._progress = self._progress
         logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
@@ -631,7 +649,12 @@ class ReactionPipeline:
         )
         return self._next("unique", dict(self._library), tuple(kept))
 
-    def deprotect(self, deprotections: Iterable[object] | None = None) -> ReactionPipeline:
+    def deprotect(
+        self,
+        deprotections: Iterable[object] | None = None,
+        *,
+        progress: bool | None = None,
+    ) -> ReactionPipeline:
         """Remove protecting groups from every molecule and product record.
 
         Parameters
@@ -639,39 +662,52 @@ class ReactionPipeline:
         deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
             Rules to apply.  None (default) uses
             :func:`~rxnpipeline.get_deprotections`: 22 of the 25 RDKit
-            built-ins plus rxnpipeline's 13 custom rules.  The N-acetyl,
+            built-ins plus rxnpipeline's 18 custom rules.  The N-acetyl,
             N-benzoyl and N-para-methoxyphenyl (PMP) amine rules are left
             out because they would also undo bonds formed by :meth:`react`
             (amides of acetic/benzoic acid, products of p-anisidine); pass
             ``get_deprotections(include_n_acyl=True, include_pmp=True)`` to
             apply them.
+        progress : bool, optional
+            Show a progress bar over the distinct structures (library
+            molecules and record products, each deprotected once).
+            Default: the pipeline's :attr:`progress`.
 
         Notes
         -----
-        Molecules that RDKit cannot process keep their original SMILES; they
-        are counted and logged.  Molecules that become identical after
-        deprotection are merged in the library (first name kept), while every
+        When the deprotection rules would also undo a bond formed by a
+        preceding :meth:`react` step (e.g. ester deprotection after
+        ``esterification``), consider using ``react(deprotect=True)``
+        instead, which deprotects and caps the building blocks *before*
+        enumeration so reaction-formed bonds are never at risk.
+
+        Molecules that RDKit cannot process, or whose deprotected structure
+        is not a valid molecule (see :func:`~rxnpipeline.deprotect_smiles`),
+        keep their original SMILES; they are counted and logged.  Molecules
+        that become identical after deprotection are merged in the library
+        (first name kept), while every
         record keeps its own row with the ``deprotected`` field filled in.
         Chain :meth:`unique` to keep one record per deprotected structure.
         """
         rules = get_deprotections() if deprotections is None else list(deprotections)
-        cache: dict[str, str | None] = {}
+        progress = self._progress if progress is None else progress
+        # Each distinct structure once: library molecules first, then record products.
+        structures = list(dict.fromkeys([*self._library, *(r.final for r in self._records)]))
+        final: dict[str, str] = {}
         n_failed = 0
-
-        def _final(smi: str) -> str:
-            nonlocal n_failed
-            if smi not in cache:
+        with tqdm(total=len(structures), desc="deprotect", unit="mol", disable=not progress) as bar:
+            for smi in structures:
                 out = deprotect_smiles(smi, deprotections=rules)  # type: ignore[arg-type]
                 if out is None:
                     n_failed += 1
                     logger.warning("Deprotection failed, keeping original: %s", smi)
-                cache[smi] = out
-            return cache[smi] or smi
+                final[smi] = out or smi
+                bar.update()
 
         library: dict[str, str] = {}
         n_changed = n_merged = 0
         for smi, name in self._library.items():
-            out = _final(smi)
+            out = final[smi]
             n_changed += out != smi
             if out in library:
                 n_merged += 1
@@ -680,7 +716,7 @@ class ReactionPipeline:
 
         records = []
         for r in self._records:
-            out = _final(r.final)
+            out = final[r.final]
             records.append(replace(r, deprotected=out if out != r.product else ""))
 
         logger.info(
@@ -703,6 +739,7 @@ class ReactionPipeline:
         name_sep: str = "_",
         progress: bool | None = None,
         custom_reactions: Mapping[str, str] | None = None,
+        deprotect: bool = False,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
 
@@ -760,6 +797,20 @@ class ReactionPipeline:
         custom_reactions : Mapping[str, str], optional
             Deprecated: pass :class:`Reaction` objects or a ``{name: smarts}``
             dict in *reaction_list* instead.  Still added to *reaction_list*.
+        deprotect : bool, default False
+            Pre-deprotect both building-block libraries before enumeration.
+            Each deprotection site is capped with an inert ``[Xe]`` atom
+            so that it cannot participate in the reaction, the capped
+            libraries are enumerated as usual, and every product is then
+            uncapped (``[Xe]`` removed, hydrogen restored).  This avoids
+            the conflict where :meth:`deprotect` would undo a bond that
+            the reaction just formed (e.g. esterification products
+            hydrolysed back by the methyl-ester deprotection rule).
+            When True, a separate :meth:`deprotect` call is unnecessary
+            for the default rules.
+
+            Building blocks without protecting groups pass through
+            unchanged.  Stereochemistry (R/S, E/Z) is preserved.
 
         Notes
         -----
@@ -773,6 +824,13 @@ class ReactionPipeline:
         A step with only custom reactions computes no keys: custom
         reactions bypass the template index and are tried on every pair
         (see :class:`Reaction`).  Pairs are generated lazily.
+
+        Neither enumerator sanitizes its products, so every new product is
+        parsed once with RDKit.  Products RDKit cannot parse (e.g. from a
+        custom SMARTS that also matches pyridine nitrogens and makes a
+        neutral four-bonded N) are dropped: each is logged with its
+        reactants, reaction and the reason, and the number of dropped
+        products and records is logged at the end.
         """
         if custom_reactions is not None:
             warnings.warn(
@@ -790,11 +848,47 @@ class ReactionPipeline:
         parts = [bundled if bundled == "all" else ", ".join(bundled)]
         if custom:
             parts.append(f"custom: {', '.join(custom)}")
+        if deprotect:
+            parts.append("deprotect")
         label = f"react({'; '.join(p for p in parts if p)})"
         n_cores = self._n_cores if n_cores is None else n_cores
         progress = self._progress if progress is None else progress
         library_a = self._library
         library_b = dict(partner)
+
+        # -- pre-deprotect & cap -------------------------------------------
+        cap_map_a: dict[str, str] = {}  # capped -> original
+        cap_map_b: dict[str, str] = {}
+        if deprotect:
+            dp_rules = get_deprotections()
+            capped_a: dict[str, str] = {}  # capped_smi -> name
+            n_merged_a = 0
+            for smi, name in library_a.items():
+                capped = _predeprotect_and_cap(smi, dp_rules)
+                cap_map_a[capped] = smi
+                if capped in capped_a:
+                    n_merged_a += 1
+                    continue
+                capped_a[capped] = name
+            capped_b: dict[str, str] = {}
+            n_merged_b = 0
+            for smi, name in library_b.items():
+                capped = _predeprotect_and_cap(smi, dp_rules)
+                cap_map_b[capped] = smi
+                if capped in capped_b:
+                    n_merged_b += 1
+                    continue
+                capped_b[capped] = name
+            if n_merged_a or n_merged_b:
+                logger.info(
+                    "%s: pre-deprotect merged %d + %d duplicate capped molecules",
+                    label,
+                    n_merged_a,
+                    n_merged_b,
+                )
+            library_a = capped_a
+            library_b = capped_b
+
         if parallel is None:
             parallel = n_cores != 1
         if not library_a or not library_b:
@@ -836,6 +930,8 @@ class ReactionPipeline:
         records: list[ProductRecord] = []
         products: dict[str, str] = {}
         n_hits = n_dup = 0  # n_dup: records whose product an earlier record already gave
+        invalid: set[str] = set()  # products RDKit cannot parse, dropped
+        n_invalid_records = 0
         # Bundled reactions run in smartreact's ReactionEnumerator, custom ones
         # in CustomReactionEnumerator; the results of each chunk are merged in
         # pair order, bundled before custom within a pair.
@@ -885,20 +981,40 @@ class ReactionPipeline:
                     a_name = library_a[result.reactant_a]
                     b_name = library_b[result.reactant_b]
                     name = f"{a_name}{name_sep}{b_name}"
+                    # Map back to original BB SMILES when deprotecting.
+                    orig_a = cap_map_a.get(result.reactant_a, result.reactant_a)
+                    orig_b = cap_map_b.get(result.reactant_b, result.reactant_b)
                     for product in result.products:
-                        if product in products:
+                        final_product = _uncap_smiles(product) if deprotect else product
+                        if final_product in products:
                             n_dup += 1
+                        elif final_product in invalid:
+                            n_invalid_records += 1
+                            continue
+                        elif problem := _smiles_problem(final_product):
+                            invalid.add(final_product)
+                            n_invalid_records += 1
+                            logger.warning(
+                                "%s: dropped invalid product %s from %s + %s (%s): %s",
+                                label,
+                                final_product,
+                                orig_a,
+                                orig_b,
+                                result.reaction_name,
+                                problem,
+                            )
+                            continue
                         else:
-                            products[product] = name
+                            products[final_product] = name
                         records.append(
                             ProductRecord(
                                 name=name,
-                                reactant_a=result.reactant_a,
+                                reactant_a=orig_a,
                                 reactant_a_name=a_name,
-                                reactant_b=result.reactant_b,
+                                reactant_b=orig_b,
                                 reactant_b_name=b_name,
                                 reaction_name=result.reaction_name,
-                                product=product,
+                                product=final_product,
                             )
                         )
                 bar.set_postfix(products=len(products), refresh=False)
@@ -913,6 +1029,13 @@ class ReactionPipeline:
             len(records),
             n_dup,
         )
+        if invalid:
+            logger.warning(
+                "%s: %d invalid products (%d records) dropped; RDKit cannot parse them",
+                label,
+                len(invalid),
+                n_invalid_records,
+            )
         return self._next(label, products, tuple(records), keys)
 
     def _compute_keys(
@@ -1033,7 +1156,11 @@ class ReactionPipeline:
             and an existing file is overwritten.
         properties : bool
             Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
-            structure, once per structure.  If False those columns are left
+            structure, once per structure.  Values are cached and shared
+            with every pipeline derived from the same start, so a later
+            :meth:`write_csv` or :meth:`write_sdf` (also after
+            :meth:`filter`, :meth:`unique` or another step) only computes
+            structures not seen before.  If False those columns are left
             empty.
         n_cores : int, optional
             Worker processes for the properties.  Default: the pipeline's
@@ -1086,7 +1213,8 @@ class ReactionPipeline:
             and an existing file is overwritten.
         properties : bool
             Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
-            structure.  If False those properties are left empty.
+            structure, reusing values cached by an earlier :meth:`write_csv`
+            or :meth:`write_sdf`.  If False those properties are left empty.
         n_cores, progress : optional
             As in :meth:`write_csv`.
 
@@ -1141,21 +1269,35 @@ class ReactionPipeline:
 
         After a :meth:`react` step there is one row per :class:`ProductRecord`;
         before any reaction, one row per library molecule.  Properties are
-        computed first, once per final structure (in a process pool when
-        ``n_cores > 1``).
+        computed first, once per final structure not in the property cache
+        (in a process pool when ``n_cores > 1``), and added to the cache.
         """
         rows: tuple[ProductRecord, ...] | list[ProductRecord] = self._records or [
             ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
         ]
         blank: PropertyValues = [""] * len(PROPERTY_COLUMNS)
-        props_by: dict[str, PropertyValues] = {}
+        props_by: _PropertyCache = {}
         if properties:
-            props_by = _properties_of(
-                list(dict.fromkeys(r.final for r in rows)),
-                n_cores=self._n_cores if n_cores is None else n_cores,
-                progress=self._progress if progress is None else progress,
-                desc=desc,
-            )
+            props_by = self._properties
+            structures = list(dict.fromkeys(r.final for r in rows))
+            missing = [s for s in structures if s not in props_by]
+            if missing:
+                logger.info(
+                    "%s: computing %d structures (%d cached)",
+                    desc,
+                    len(missing),
+                    len(structures) - len(missing),
+                )
+                props_by.update(
+                    _properties_of(
+                        missing,
+                        n_cores=self._n_cores if n_cores is None else n_cores,
+                        progress=self._progress if progress is None else progress,
+                        desc=desc,
+                    )
+                )
+            else:
+                logger.info("%s: all %d structures cached", desc, len(structures))
         for r in rows:
             props = props_by.get(r.final, blank)
             yield (

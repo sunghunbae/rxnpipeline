@@ -10,7 +10,7 @@ from smartreact import ReactionEnumerator
 
 import rxnpipeline._keys as keys_mod
 import rxnpipeline.pipeline as pipeline_mod
-from rxnpipeline import deprotect_smiles
+from rxnpipeline import deprotect_smiles, get_deprotections
 from rxnpipeline._utils import _task_size
 from rxnpipeline.pipeline import (
     CSV_COLUMNS,
@@ -373,7 +373,10 @@ def test_pipeline_settings_are_shared_by_every_step(acids, amines, monkeypatch, 
     assert calls[0][2]["n_cores"] == 1 and calls[0][2]["progress"] is False  # override
     step.react(amines, reaction_list=AMIDE)
     assert calls[-1][2]["n_cores"] == 3
-    step.write_csv(tmp_path / "a.csv").write_sdf(tmp_path / "a.sdf", n_cores=2, progress=True)
+    step.write_csv(tmp_path / "a.csv")
+    # a new pipeline (own property cache), so write_sdf computes its properties
+    other = ReactionPipeline(acids, n_cores=3, progress=False).react(amines, reaction_list=AMIDE)
+    other.write_sdf(tmp_path / "a.sdf", n_cores=2, progress=True)
     assert used == [(3, False), (2, True)]
     assert (ReactionPipeline(acids).n_cores, ReactionPipeline(acids).progress) == (1, True)
 
@@ -381,7 +384,12 @@ def test_pipeline_settings_are_shared_by_every_step(acids, amines, monkeypatch, 
 def test_parallel_properties_write_identical_files(acids, amines, tmp_path, caplog):
     p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
     p.write_csv(tmp_path / "serial.csv").write_sdf(tmp_path / "serial.sdf")
-    p.write_csv(tmp_path / "par.csv", n_cores=2).write_sdf(tmp_path / "par.sdf", n_cores=2)
+    # a separate pipeline, so the properties are not taken from p's cache
+    q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    q.write_csv(tmp_path / "par.csv", n_cores=2)
+    ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).write_sdf(
+        tmp_path / "par.sdf", n_cores=2
+    )
     assert (tmp_path / "serial.csv").read_bytes() == (tmp_path / "par.csv").read_bytes()
     assert (tmp_path / "serial.sdf").read_bytes() == (tmp_path / "par.sdf").read_bytes()
     # a structure whose properties fail is reported by the calling process
@@ -390,6 +398,44 @@ def test_parallel_properties_write_identical_files(acids, amines, tmp_path, capl
         bad.write_csv(tmp_path / "bad.csv", n_cores=2)
     assert "Property calculation skipped (unparseable SMILES): C1CC" in caplog.text
     assert "properties missing for 1 of 1 rows" in caplog.text
+    # a cached failure still counts as missing in the next file
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        bad.write_sdf(tmp_path / "bad.sdf")
+    assert "properties missing for 1 of 1 records" in caplog.text
+
+
+def test_properties_are_cached_across_writes_and_steps(
+    acids, amines, monkeypatch, tmp_path, caplog
+):
+    computed: list[list[str]] = []
+    real = pipeline_mod._properties_of
+
+    def spy(smiles, **kwargs):
+        computed.append(list(smiles))
+        return real(smiles, **kwargs)
+
+    monkeypatch.setattr(pipeline_mod, "_properties_of", spy)
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    finals = list(dict.fromkeys(r.final for r in p.records))
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.write_csv(tmp_path / "a.csv").write_sdf(tmp_path / "a.sdf")
+    assert computed == [finals]  # write_sdf reuses the write_csv values
+    assert f"write_sdf properties: all {len(finals)} structures cached" in caplog.text
+    # derived pipelines share the cache; deprotection only adds the new structures
+    d = p.deprotect().unique()
+    d.write_csv(tmp_path / "d.csv")
+    assert set(computed[1]) == {r.final for r in d.records} - set(finals) and computed[1]
+    d.filter(lambda s, n: True, name="all").write_sdf(tmp_path / "d.sdf")
+    assert len(computed) == 2
+    # cached values give the same files as a fresh computation
+    fresh = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    fresh.deprotect().unique().write_csv(tmp_path / "fresh.csv")
+    assert (tmp_path / "d.csv").read_bytes() == (tmp_path / "fresh.csv").read_bytes()
+    # properties=False neither reads nor fills the cache
+    q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    q.write_csv(tmp_path / "none.csv", properties=False)
+    assert q._properties == {} and len(computed) == 3
 
 
 def test_react_progress_bar_counts_all_pairs(capsys):
@@ -406,6 +452,26 @@ def test_react_progress_bar_counts_all_pairs(capsys):
     # chunking does not change the result
     big = ReactionPipeline(lib).react(partner, reaction_list=AMIDE, progress=False)
     assert big.records == shown.records
+
+
+def test_deprotect_progress_bar_counts_distinct_structures(capsys):
+    lib = {canon("OC(=O)c1cccnc1"): "acid0", canon("OC(=O)c1ccccc1"): "acid1"}
+    partner = {canon(ETHYLAMINE): "EtNH2", BOC_PIPERAZINE: "BocPip"}
+    p = ReactionPipeline(lib).react(partner, reaction_list=AMIDE, progress=False)
+    n = len({*p.to_dict(), *(r.final for r in p.records)})
+    assert n == len(p) == 4  # records of a react() step are the library products
+    shown = p.deprotect()
+    err = capsys.readouterr().err
+    assert "deprotect" in err and f"{n}/{n}" in err
+    quiet = p.deprotect(progress=False)
+    assert capsys.readouterr().err == ""
+    assert quiet.to_dict() == shown.to_dict() and quiet.records == shown.records
+    # the pipeline setting is the default; progress=True overrides it for one call
+    silent = ReactionPipeline(lib, progress=False).react(partner, reaction_list=AMIDE)
+    silent.deprotect()
+    assert capsys.readouterr().err == ""
+    silent.deprotect(progress=True)
+    assert f"{n}/{n}" in capsys.readouterr().err
 
 
 def test_react_rejects_bad_chunk_size(acids, amines):
@@ -433,6 +499,48 @@ def test_deprotect_updates_library_and_records(acids, amines):
     # receiver untouched
     assert all(r.deprotected == "" for r in p1.records)
     assert BOC_AMIDE in set(map(canon, p1.to_dict()))
+
+
+SEM_PYRAZOLE = canon("C[Si](C)(C)CCOCn1cccn1")
+
+
+def test_deprotect_smiles_rejects_invalid_result(caplog):
+    """RDKit's own SEM rule leaves the pyrazole N without its H (c1cnnc1): not a molecule.
+
+    The default rules remove SEM from ring N correctly, so use the built-ins only.
+    """
+    builtin = get_deprotections(include_custom=False)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.deprotection"):
+        assert deprotect_smiles(SEM_PYRAZOLE, builtin) is None
+    assert "gave an invalid molecule c1cnnc1" in caplog.text
+    assert "kekulize" in caplog.text
+
+
+def test_deprotect_keeps_original_when_result_is_invalid(caplog):
+    p = ReactionPipeline({SEM_PYRAZOLE: "SEMpz", BOC_PIPERAZINE: "BocPip"}, progress=False)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        d = p.deprotect(get_deprotections(include_custom=False))
+    assert set(d.to_dict()) == {SEM_PYRAZOLE, canon("C1CNCCN1")}
+    assert "1 failed" in caplog.text
+    assert all(Chem.MolFromSmiles(s) is not None for s in d.to_dict())
+
+
+def test_react_drops_products_rdkit_cannot_parse(tmp_path, caplog):
+    """A loose custom SMARTS alkylates pyridine N to a neutral 4-bonded N: dropped at react()."""
+    loose = Reaction("n_alkylation_loose", "[n:1].[CH2:2][Br]>>[n:1][C:2]")
+    lib = {canon("c1ccncc1"): "pyridine", canon("c1cc[nH]c1"): "pyrrole"}
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(lib, progress=False).react(
+            {canon("BrCc1ccccc1"): "BnBr"}, reaction_list=[loose]
+        )
+    assert [r.name for r in p.records] == ["pyrrole_BnBr"]
+    assert set(p.to_dict()) == {canon("c1ccc(Cn2cccc2)cc1")}
+    assert "dropped invalid product c1ccc(Cn2ccccc2)cc1 from c1ccncc1 + BrCc1ccccc1" in caplog.text
+    assert "1 invalid products (1 records) dropped" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p.write_csv(tmp_path / "out.csv")
+    assert caplog.text == ""
 
 
 N_ACYL_ACIDS = {canon(ACETIC_ACID): "AcOH", canon("OC(=O)c1ccccc1"): "BzOH"}
@@ -1072,3 +1180,98 @@ def test_find_reactions_bundled_before_custom():
 def test_find_reactions_errors(args, match):
     with pytest.raises(ValueError, match=match):
         find_reactions(*args)
+
+
+# ---------------------------------------------------------------------------
+# react(deprotect=True)
+# ---------------------------------------------------------------------------
+
+
+def test_react_deprotect_basic():
+    """deprotect=True gives the same final product as react + deprotect."""
+    p_old = (
+        ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False)
+        .react({BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE)
+        .deprotect()
+    )
+    p_new = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE, deprotect=True
+    )
+    assert set(map(canon, p_old.to_dict())) == set(map(canon, p_new.to_dict()))
+    # Records store the original (uncapped) BB SMILES.
+    for r in p_new.records:
+        assert r.reactant_b == BOC_PIPERAZINE
+    assert "deprotect" in p_new.history[0]
+
+
+def test_react_deprotect_keeps_ester_from_esterification():
+    """The conflict case: esterification + methyl-ester deprotection rule.
+
+    Without deprotect=True, deprotect() hydrolises the methyl ester that
+    esterification just formed.  With deprotect=True, the ester is kept.
+    """
+    boc_aminobenzoic = canon("OC(=O)c1ccc(NC(=O)OC(C)(C)C)cc1")
+    methanol = canon("CO")
+    p = ReactionPipeline({boc_aminobenzoic: "acid"}, progress=False).react(
+        {methanol: "MeOH"}, reaction_list="all", deprotect=True
+    )
+    finals = set(map(canon, p.to_dict()))
+    # The methyl ester must survive; Boc must be removed.
+    assert any("COC(=O)" in s or "C(=O)OC" in s for s in finals)
+    assert not any("OC(C)(C)C" in s for s in finals)
+
+
+def test_react_deprotect_selectivity():
+    """Xe caps block the capped site; the free site reacts normally."""
+    # 2×Boc diamine: both amines capped → no amide coupling possible.
+    diboc = canon("CC(C)(C)OC(=O)NCCNC(=O)OC(C)(C)C")
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {diboc: "diBoc"}, reaction_list=AMIDE, deprotect=True
+    )
+    assert len(p.records) == 0
+    # Boc-piperazine: one amine capped, one free → amide coupling works.
+    p2 = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE, deprotect=True
+    )
+    assert len(p2.records) > 0
+
+
+def test_react_deprotect_stereo():
+    """R/S chirality at the deprotection site survives cap/uncap."""
+    boc_r = canon("CC(C)(C)OC(=O)N[C@@H](C)c1ccccc1")
+    aryl_br = canon("Brc1ccncc1")
+    p = ReactionPipeline({boc_r: "R-amine"}, progress=False).react(
+        {aryl_br: "ArBr"}, reaction_list="all", deprotect=True
+    )
+    for r in p.records:
+        mol = Chem.MolFromSmiles(r.product)
+        assert mol is not None
+        Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+        cip = {a.GetProp("_CIPCode") for a in mol.GetAtoms() if a.HasProp("_CIPCode")}
+        assert cip, f"stereo lost in {r.product}"
+
+
+def test_react_deprotect_no_xe_in_output():
+    """Products and the library must never contain [Xe]."""
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE, deprotect=True
+    )
+    for smi in p.to_dict():
+        assert "Xe" not in smi and "[Xe]" not in smi
+    for r in p.records:
+        assert "Xe" not in r.product
+
+
+def test_react_deprotect_unprotected_bb_unchanged():
+    """A building block without protecting groups passes through as-is."""
+    free_pip = canon("C1CNCCN1")
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {free_pip: "pip"}, reaction_list=AMIDE, deprotect=True
+    )
+    for r in p.records:
+        assert r.reactant_b == free_pip
+    # Should match the non-deprotect version exactly.
+    p2 = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {free_pip: "pip"}, reaction_list=AMIDE
+    )
+    assert set(map(canon, p.to_dict())) == set(map(canon, p2.to_dict()))

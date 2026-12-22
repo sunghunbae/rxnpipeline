@@ -10,8 +10,10 @@ reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
 The default rule set combines 22 of the 25 built-in RDKit ``rdDeprotect``
-rules with 13 custom rules for thiol, carboxylic-acid ester, additional amine
-and additional alcohol protecting groups that are common in vendor catalogues.
+rules with 18 custom rules for thiol, carboxylic-acid ester, additional amine
+(including SEM, Boc, Cbz, Ts and Fmoc on aromatic ring nitrogens, which get
+their N-H back) and additional alcohol protecting groups that are common in vendor
+catalogues.
 
 Three built-in amine rules are left out by default because, after
 enumeration, they cannot tell a protecting group from a bond that the
@@ -43,6 +45,8 @@ from collections.abc import Sequence
 
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdDeprotect
+
+from ._utils import _smiles_problem
 
 RDLogger.DisableLog("rdApp.*")  # type: ignore[attr-defined]
 
@@ -81,27 +85,29 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "para-methoxybenzyl_thiol",
     ),
     # ── Carboxylic acid (ester-as-protection, rdDeprotect has none) ──
+    # The carbonyl C must carry a carbon, so carbamates (Boc/Cbz, also on
+    # aromatic N) and carbonates are not turned into N-COOH / carbonic acid.
     rdDeprotect.DeprotectData(
         "acid",
-        "[C;$(C=O);!$(C(=O)N):2][O;H0;R0:1][C;R0]([C;H3])([C;H3])[C;H3]>>[C:2][O;H1:1]",
+        "[C;$(C(=O)[#6]):2][O;H0;R0:1][C;R0]([C;H3])([C;H3])[C;H3]>>[C:2][O;H1:1]",
         "tBu",
         "tert-butyl_ester",
     ),
     rdDeprotect.DeprotectData(
         "acid",
-        "[C;$(C=O);!$(C(=O)N):2][O;H0;R0:1][C;H3;R0]>>[C:2][O;H1:1]",
+        "[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H3;R0]>>[C:2][O;H1:1]",
         "Me",
         "methyl_ester",
     ),
     rdDeprotect.DeprotectData(
         "acid",
-        "[C;$(C=O);!$(C(=O)N):2][O;H0;R0:1][C;H2;R0][C;H3]>>[C:2][O;H1:1]",
+        "[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H2;R0][C;H3]>>[C:2][O;H1:1]",
         "Et",
         "ethyl_ester",
     ),
     rdDeprotect.DeprotectData(
         "acid",
-        "[C;$(C=O);!$(C(=O)N):2][O;H0;R0:1][C;H2;R0]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[C:2][O;H1:1]",
+        "[C;$(C(=O)[#6]):2][O;H0;R0:1][C;H2;R0]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[C:2][O;H1:1]",
         "Bn",
         "benzyl_ester",
     ),
@@ -124,6 +130,40 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "Troc",
         "2,2,2-trichloroethoxycarbonyl",
     ),
+    # ── Aromatic ring N (azoles, indoles): restore the N-H ──
+    # RDKit's SEM rule ([#7:1]...>>[#7:1]) leaves the ring N without its H
+    # (c1cnnc1, not a valid molecule), and its Boc/Cbz/Ts/Fmoc rules only
+    # match aliphatic N; these run first and give the [nH] heterocycle.
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1][C;H2]O[C;H2][C;H2][Si]([C;H3])([C;H3])[C;H3]>>[nH:1]",
+        "SEM",
+        "trimethylsilylethoxymethyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(=O)OC([C;H3])([C;H3])[C;H3]>>[nH:1]",
+        "Boc",
+        "tert-butyloxycarbonyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(=O)O[C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[nH:1]",
+        "Cbz",
+        "carbobenzyloxy_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]S(=O)(=O)c1[c;H1][c;H1]c([C;H3])[c;H1][c;H1]1>>[nH:1]",
+        "Ts",
+        "tosyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n:1]C(=O)O[C;H2][C;H1]1c2ccccc2-c2ccccc21>>[nH:1]",
+        "Fmoc",
+        "9-fluorenylmethyloxycarbonyl_aromatic_N",
+    ),
     # ── Alcohol (additional) ──
     rdDeprotect.DeprotectData(
         "alcohol",
@@ -131,9 +171,10 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "TBDPS",
         "tert-butyldiphenylsilyl",
     ),
+    # Skips allyl carbamates, so Alloc on aromatic N does not become N-COOH.
     rdDeprotect.DeprotectData(
         "alcohol",
-        "[O;H0;R0:1][C;H2;R0]C=C>>[O;H1:1]",
+        "[O;H0;R0;!$(OC(=O)[#7]):1][C;H2;R0]C=C>>[O;H1:1]",
         "Allyl",
         "allyl_ether",
     ),
@@ -157,7 +198,7 @@ def get_deprotections(
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
-    The list starts with the 13 rxnpipeline custom rules (when
+    The list starts with the 18 rxnpipeline custom rules (when
     *include_custom* is True), followed by the RDKit built-in rules.
     Custom rules run first so that multi-step protecting groups (e.g. Acm)
     are removed before a built-in rule can partially match them.
@@ -183,7 +224,7 @@ def get_deprotections(
     -------
     list[rdDeprotect.DeprotectData]
         22 built-in rules by default, plus 2 with ``include_n_acyl=True``
-        and 1 with ``include_pmp=True`` (25 with both); plus 13 custom rules
+        and 1 with ``include_pmp=True`` (25 with both); plus 18 custom rules
         when *include_custom* is True.
     """
     excluded: set[tuple[str, str]] = set()
@@ -232,8 +273,10 @@ def deprotect_smiles(
     Returns
     -------
     str or None
-        Canonical SMILES with protecting groups removed,
-        or None if the input cannot be parsed.
+        Canonical SMILES with protecting groups removed, or None (with a
+        warning) if the input cannot be parsed or the deprotected structure
+        is not a valid molecule, e.g. a ring nitrogen left without its
+        hydrogen by RDKit's SEM rule (``c1cnnc1`` from SEM-pyrazole).
     """
     if not smiles:
         return None
@@ -244,7 +287,102 @@ def deprotect_smiles(
     if deprotections is None:
         deprotections = get_deprotections()
     mol = rdDeprotect.Deprotect(mol, deprotections)
-    return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+    out = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+    problem = _smiles_problem(out)
+    if problem:
+        logger.warning("Deprotection of %s gave an invalid molecule %s (%s)", smiles, out, problem)
+        return None
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pre-deprotection capping helpers for ``react(deprotect=True)``
+# ---------------------------------------------------------------------------
+# Atomic number of the inert cap atom.  Xe is a noble gas that never appears
+# in organic reaction SMARTS, so it blocks the capped site from reacting.
+_CAP_Z = 54  # Xe
+
+
+def _predeprotect_and_cap(
+    smiles: str,
+    rules: Sequence[rdDeprotect.DeprotectData],
+) -> str:
+    """Deprotect *smiles* and cap every freed site with ``[Xe]``.
+
+    Uses isotope tags to track atoms through ``rdDeprotect.Deprotect``:
+    atoms whose total-H count increases are deprotection sites, and one
+    hydrogen on each site is replaced by a single-bonded xenon.
+
+    Returns the original *smiles* unchanged when no rule fires.
+    Stereochemistry (R/S and E/Z) is preserved.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+
+    # Tag every heavy atom so we can compare H counts after deprotection.
+    rw = Chem.RWMol(mol)
+    for atom in rw.GetAtoms():
+        atom.SetIsotope(atom.GetIdx() + 1)
+    Chem.SanitizeMol(rw)
+
+    dp = rdDeprotect.Deprotect(rw, rules)
+
+    orig_h: dict[int, int] = {
+        a.GetIsotope(): a.GetTotalNumHs() for a in rw.GetAtoms() if a.GetIsotope()
+    }
+    dp_h: dict[int, int] = {
+        a.GetIsotope(): a.GetTotalNumHs() for a in dp.GetAtoms() if a.GetIsotope()
+    }
+
+    # Collect sites BEFORE mutating the molecule (avoid size-changed errors).
+    sites: list[tuple[int, int]] = []  # (atom_idx_in_dp, n_gained)
+    for atom in dp.GetAtoms():
+        iso = atom.GetIsotope()
+        if iso and dp_h.get(iso, 0) > orig_h.get(iso, 0):
+            sites.append((atom.GetIdx(), dp_h[iso] - orig_h[iso]))
+
+    if not sites:
+        return smiles  # nothing was deprotected
+
+    rw2 = Chem.RWMol(dp)
+    for idx, n_gained in sites:
+        atom = rw2.GetAtomWithIdx(idx)
+        for _ in range(n_gained):
+            expl = atom.GetNumExplicitHs()
+            impl = atom.GetTotalNumHs() - expl
+            if impl > 0:
+                atom.SetNoImplicit(True)
+                atom.SetNumExplicitHs(expl + impl - 1)
+            else:
+                atom.SetNumExplicitHs(max(0, expl - 1))
+            xe_idx = rw2.AddAtom(Chem.Atom(_CAP_Z))
+            rw2.AddBond(idx, xe_idx, Chem.BondType.SINGLE)
+
+    # Strip isotope tags.
+    for atom in rw2.GetAtoms():
+        atom.SetIsotope(0)
+
+    Chem.SanitizeMol(rw2)
+    return Chem.MolToSmiles(rw2, canonical=True, isomericSmiles=True)
+
+
+def _uncap_smiles(smiles: str) -> str:
+    """Remove every ``[Xe]`` cap atom and restore the hydrogen it replaced."""
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+    rw = Chem.RWMol(mol)
+    to_remove: list[int] = []
+    for atom in rw.GetAtoms():
+        if atom.GetAtomicNum() == _CAP_Z:
+            to_remove.append(atom.GetIdx())
+            for nbr in atom.GetNeighbors():
+                nbr.SetNumExplicitHs(nbr.GetNumExplicitHs() + 1)
+    for idx in sorted(to_remove, reverse=True):
+        rw.RemoveAtom(idx)
+    Chem.SanitizeMol(rw)
+    return Chem.MolToSmiles(rw, canonical=True, isomericSmiles=True)
 
 
 __all__ = ["N_ACYL_RULES", "PMP_RULES", "deprotect_smiles", "get_deprotections"]
