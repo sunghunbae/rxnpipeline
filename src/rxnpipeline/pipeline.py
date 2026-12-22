@@ -662,7 +662,7 @@ class ReactionPipeline:
         deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
             Rules to apply.  None (default) uses
             :func:`~rxnpipeline.get_deprotections`: 22 of the 25 RDKit
-            built-ins plus rxnpipeline's 21 custom rules.  The N-acetyl,
+            built-ins plus rxnpipeline's 22 custom rules.  The N-acetyl,
             N-benzoyl and N-para-methoxyphenyl (PMP) amine rules are left
             out because they would also undo bonds formed by :meth:`react`
             (amides of acetic/benzoic acid, products of p-anisidine); pass
@@ -740,6 +740,7 @@ class ReactionPipeline:
         progress: bool | None = None,
         custom_reactions: Mapping[str, str] | None = None,
         deprotect: bool = False,
+        deprotections: Iterable[object] | None = None,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
 
@@ -806,11 +807,18 @@ class ReactionPipeline:
             the conflict where :meth:`deprotect` would undo a bond that
             the reaction just formed (e.g. esterification products
             hydrolysed back by the methyl-ester deprotection rule).
-            When True, a separate :meth:`deprotect` call is unnecessary
-            for the default rules.
+            When True, a separate :meth:`deprotect` call is unnecessary.
 
             Building blocks without protecting groups pass through
             unchanged.  Stereochemistry (R/S, E/Z) is preserved.
+        deprotections : iterable of ``rdDeprotect.DeprotectData``, optional
+            Rules for *deprotect*.  None (default) uses
+            :func:`~rxnpipeline.get_deprotections` with its defaults; pass
+            e.g. ``get_deprotections(include_aromatic_n_alkyl=True)`` to also
+            remove Bn, PMB and MOM from aromatic ring nitrogens.  Because
+            the building blocks are deprotected before the reaction, opt-in
+            rules cannot undo bonds that the reaction forms.  Raises
+            ``ValueError`` when given without ``deprotect=True``.
 
         Notes
         -----
@@ -848,8 +856,17 @@ class ReactionPipeline:
         parts = [bundled if bundled == "all" else ", ".join(bundled)]
         if custom:
             parts.append(f"custom: {', '.join(custom)}")
+        if deprotections is not None and not deprotect:
+            raise ValueError("react(): deprotections requires deprotect=True")
+        dp_rules = (
+            (get_deprotections() if deprotections is None else list(deprotections))
+            if deprotect
+            else []
+        )
         if deprotect:
-            parts.append("deprotect")
+            parts.append(
+                "deprotect" if deprotections is None else f"deprotect: {len(dp_rules)} rules"
+            )
         label = f"react({'; '.join(p for p in parts if p)})"
         n_cores = self._n_cores if n_cores is None else n_cores
         progress = self._progress if progress is None else progress
@@ -860,11 +877,10 @@ class ReactionPipeline:
         cap_map_a: dict[str, str] = {}  # capped -> original
         cap_map_b: dict[str, str] = {}
         if deprotect:
-            dp_rules = get_deprotections()
             capped_a: dict[str, str] = {}  # capped_smi -> name
             n_merged_a = 0
             for smi, name in library_a.items():
-                capped = _predeprotect_and_cap(smi, dp_rules)
+                capped = _predeprotect_and_cap(smi, dp_rules)  # type: ignore[arg-type]
                 cap_map_a[capped] = smi
                 if capped in capped_a:
                     n_merged_a += 1
@@ -873,7 +889,7 @@ class ReactionPipeline:
             capped_b: dict[str, str] = {}
             n_merged_b = 0
             for smi, name in library_b.items():
-                capped = _predeprotect_and_cap(smi, dp_rules)
+                capped = _predeprotect_and_cap(smi, dp_rules)  # type: ignore[arg-type]
                 cap_map_b[capped] = smi
                 if capped in capped_b:
                     n_merged_b += 1

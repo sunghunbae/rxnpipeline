@@ -1275,3 +1275,33 @@ def test_react_deprotect_unprotected_bb_unchanged():
         {free_pip: "pip"}, reaction_list=AMIDE
     )
     assert set(map(canon, p.to_dict())) == set(map(canon, p2.to_dict()))
+
+
+def test_react_deprotect_custom_rules():
+    """deprotections= passes custom rules to the capping step."""
+    from rxnpipeline import get_deprotections
+
+    bn_pyrazole = canon("c1ccc(Cn2cccn2)cc1")
+    # Default rules keep N-benzyl on aromatic N.
+    p_default = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {bn_pyrazole: "BnPyr"}, reaction_list=AMIDE, deprotect=True
+    )
+    for r in p_default.records:
+        assert "Cn1" in r.product or "Cn2" in r.product  # Bn intact
+    # With include_aromatic_n_alkyl the Bn is stripped.
+    rules = get_deprotections(include_aromatic_n_alkyl=True)
+    p_alkyl = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False).react(
+        {bn_pyrazole: "BnPyr"}, reaction_list=AMIDE, deprotect=True, deprotections=rules
+    )
+    for r in p_alkyl.records:
+        assert "[nH]" in r.product or "[NH]" in r.product
+    assert "deprotect: " in p_alkyl.history[0]
+
+
+def test_react_deprotections_without_deprotect_raises():
+    """deprotections= without deprotect=True is an error."""
+    from rxnpipeline import get_deprotections
+
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False)
+    with pytest.raises(ValueError, match="deprotections requires deprotect"):
+        p.react({BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE, deprotections=get_deprotections())

@@ -8,7 +8,13 @@
 from .buildingblock import BBLibrary
 from .catalog import available_reactions, print_reactions
 from .custom import CustomReactionEnumerator
-from .deprotection import N_ACYL_RULES, PMP_RULES, deprotect_smiles, get_deprotections
+from .deprotection import (
+    AROMATIC_N_ALKYL_RULES,
+    N_ACYL_RULES,
+    PMP_RULES,
+    deprotect_smiles,
+    get_deprotections,
+)
 from .pipeline import (
     CSV_COLUMNS,
     PROPERTY_COLUMNS,
@@ -22,6 +28,7 @@ from .pipeline import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "AROMATIC_N_ALKYL_RULES",
     "CSV_COLUMNS",
     "N_ACYL_RULES",
     "PMP_RULES",

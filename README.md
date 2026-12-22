@@ -375,7 +375,7 @@ missing parent folders and logs a warning for a relative output path.
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
 that survive reaction conditions: enumerate with the protected building
 blocks, then deprotect the products. `deprotect_smiles` uses 22 of the 25
-built-in RDKit `rdDeprotect` rules plus 21 custom rules. Three built-in amine
+built-in RDKit `rdDeprotect` rules plus 22 custom rules. Three built-in amine
 rules are left out by default because they would also undo bonds formed by
 the enumerated reaction:
 
@@ -385,6 +385,10 @@ the enumerated reaction:
 * N-para-methoxyphenyl (PMP) would strip the 4-methoxyphenyl group from
   products of p-anisidine (e.g. `snar_amine` or Buchwald-Hartwig); use
   `get_deprotections(include_pmp=True)` to turn it back on.
+
+Bn, PMB and MOM on aromatic ring nitrogens are not removed by default either,
+because `sn2_nheterocycle` makes those N-alkyl azoles; use
+`get_deprotections(include_aromatic_n_alkyl=True)` to remove them.
 
 The simplest way is to pass `deprotect=True` to `react()`.  Each building
 block is deprotected before enumeration, and the freed sites are temporarily
@@ -401,6 +405,18 @@ result = (
 )
 # The methyl ester formed by esterification is kept;
 # Boc is removed and the amine freed — no separate .deprotect() needed.
+
+# To also remove Bn/PMB/MOM from aromatic ring N, pass custom rules:
+from rxnpipeline import get_deprotections
+result2 = (
+    ReactionPipeline({"OC(=O)c1cccnc1": "acid"})
+    .react(
+        {"c1ccc(Cn2cccn2)cc1": "BnPyr"},
+        reaction_list="amide_coupling",
+        deprotect=True,
+        deprotections=get_deprotections(include_aromatic_n_alkyl=True),
+    )
+)
 ```
 
 Without `deprotect=True`, use `deprotect_smiles` or the `.deprotect()` method
@@ -418,8 +434,8 @@ for d in get_deprotections():
 
 #### Deprotection rules
 
-`get_deprotections()` returns these 43 rules in the order they are applied:
-the 21 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
+`get_deprotections()` returns these 44 rules in the order they are applied:
+the 22 custom rules first (Trt to Allyl), then the 22 built-in RDKit rules.
 Classes and full names are RDKit's `deprotection_class` and `full_name`
 (underscores shown as spaces).
 
@@ -444,6 +460,7 @@ Classes and full names are RDKit's `deprotection_class` and `full_name`
 | amine | `[n:1]C(=O)O[C;H2]C=C>>[nH:1]` | Alloc | allyloxycarbonyl aromatic N |
 | amine | `[n:1]C(=O)O[C;H2]C(Cl)(Cl)Cl>>[nH:1]` | Troc | 2,2,2-trichloroethoxycarbonyl aromatic N |
 | amine | `[n:1]C(c1ccccc1)(c1ccccc1)c1ccccc1>>[nH:1]` | Trt | trityl aromatic N |
+| amine | `[n;+0;!$(n:c=[O,S]):1][C;H1;R1]1[C;H2][C;H2][C;H2][C;H2]O1>>[nH:1]` | THP | tetrahydropyranyl aromatic N |
 | alcohol | `CC(C)([Si](c1ccccc1)(c1ccccc1)[O;H0:1])C>>[O;H1:1]` | TBDPS | tert-butyldiphenylsilyl |
 | alcohol | `[O;H0;R0;!$(OC(=O)[#7]):1][C;H2;R0]C=C>>[O;H1:1]` | Allyl | allyl ether |
 | alcohol | `CC(C)([Si](C)(C)[O;H0:1])C>>[O;H1:1]` | TBDMS | tert-butyldimethylsilyl |
@@ -476,6 +493,20 @@ The three built-in RDKit rules that are off by default:
 | amine | `[C;H3;R0][O;R0]c1[c;H1][c;H1][c]([NX3;H0,H1;!$(NC=O):1])[c;H1][c;H1]1>>[N:1]` | PMP | para-methoxyphenyl (`include_pmp=True`) |
 | amine | `[NX3;H0,H1:1]C(=O)c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[N:1]` | Bz | benzoyl (`include_n_acyl=True`) |
 | amine | `[NX3;H0,H1:1][C;R0](=O)[C;H3]>>[N:1]` | Ac | acetamide (`include_n_acyl=True`) |
+
+The three custom aromatic-N alkyl rules that are opt-in with
+`get_deprotections(include_aromatic_n_alkyl=True)` (`AROMATIC_N_ALKYL_RULES`).
+They run after the custom rules and before the built-in rules. They are off by
+default because the bundled `sn2_nheterocycle` reaction makes the same N-Bn,
+N-PMB and N-MOM azoles from benzyl, PMB and MOM halides, and N-benzyl azoles
+in building blocks are often permanent substituents. Ring N next to C=O or C=S
+(pyridones, uracils) and charged ring N are not matched.
+
+| Class | Reaction SMARTS | Abbreviation | Full name |
+| --- | --- | --- | --- |
+| amine | `[n;+0;!$(n:c=[O,S]):1][C;H2]c1[c;H1][c;H1]c(O[C;H3])[c;H1][c;H1]1>>[nH:1]` | PMB | para-methoxybenzyl aromatic N |
+| amine | `[n;+0;!$(n:c=[O,S]):1][C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[nH:1]` | Bn | benzyl aromatic N |
+| amine | `[n;+0;!$(n:c=[O,S]):1][C;H2]O[C;H3]>>[nH:1]` | MOM | methoxymethyl aromatic N |
 
 ### Multi-step pipelines
 

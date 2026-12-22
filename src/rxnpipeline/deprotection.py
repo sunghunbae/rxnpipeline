@@ -10,10 +10,12 @@ reactions with the protected building blocks (the protecting groups survive
 the reaction conditions), then strip the protecting groups from the products.
 
 The default rule set combines 22 of the 25 built-in RDKit ``rdDeprotect``
-rules with 21 custom rules for thiol, carboxylic-acid ester, additional amine
-(including SEM, Boc, Cbz, Ts, Fmoc, Alloc, Troc and Trt on aromatic ring
+rules with 22 custom rules for thiol, carboxylic-acid ester, additional amine
+(including SEM, Boc, Cbz, Ts, Fmoc, Alloc, Troc, Trt and THP on aromatic ring
 nitrogens, which get their N-H back) and additional alcohol protecting groups
-that are common in vendor catalogues.
+that are common in vendor catalogues.  Bn, PMB and MOM on aromatic ring
+nitrogens are opt-in (``get_deprotections(include_aromatic_n_alkyl=True)``)
+because the ``sn2_nheterocycle`` reaction forms the same N-alkyl azoles.
 
 Three built-in amine rules are left out by default because, after
 enumeration, they cannot tell a protecting group from a bond that the
@@ -182,6 +184,14 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "Trt",
         "trityl_aromatic_N",
     ),
+    # Neutral ring N not next to a C=O/C=S (so N-substituted pyridones,
+    # uracils and quinazolinediones are kept).
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n;+0;!$(n:c=[O,S]):1][C;H1;R1]1[C;H2][C;H2][C;H2][C;H2]O1>>[nH:1]",
+        "THP",
+        "tetrahydropyranyl_aromatic_N",
+    ),
     # ── Alcohol (additional) ──
     rdDeprotect.DeprotectData(
         "alcohol",
@@ -196,6 +206,37 @@ _CUSTOM_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
         "Allyl",
         "allyl_ether",
     ),
+)
+
+# Opt-in custom rules (``include_aromatic_n_alkyl=True``): N-benzyl,
+# N-para-methoxybenzyl and N-methoxymethyl on aromatic ring N.  Off by default
+# because the bundled ``sn2_nheterocycle`` reaction makes exactly these
+# N-alkyl azoles from benzyl, PMB and MOM halides, and in building blocks an
+# N-benzyl azole is often a permanent substituent.
+_AROMATIC_N_ALKYL_DEPROTECTIONS: tuple[rdDeprotect.DeprotectData, ...] = (
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n;+0;!$(n:c=[O,S]):1][C;H2]c1[c;H1][c;H1]c(O[C;H3])[c;H1][c;H1]1>>[nH:1]",
+        "PMB",
+        "para-methoxybenzyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n;+0;!$(n:c=[O,S]):1][C;H2]c1[c;H1][c;H1][c;H1][c;H1][c;H1]1>>[nH:1]",
+        "Bn",
+        "benzyl_aromatic_N",
+    ),
+    rdDeprotect.DeprotectData(
+        "amine",
+        "[n;+0;!$(n:c=[O,S]):1][C;H2]O[C;H3]>>[nH:1]",
+        "MOM",
+        "methoxymethyl_aromatic_N",
+    ),
+)
+
+#: Full names of the opt-in aromatic-N alkyl rules (``include_aromatic_n_alkyl``).
+AROMATIC_N_ALKYL_RULES: frozenset[str] = frozenset(
+    d.full_name for d in _AROMATIC_N_ALKYL_DEPROTECTIONS
 )
 
 # Built-in rules, as (deprotection_class, abbreviation), whose "protecting group"
@@ -213,11 +254,13 @@ def get_deprotections(
     include_custom: bool = True,
     include_n_acyl: bool = False,
     include_pmp: bool = False,
+    include_aromatic_n_alkyl: bool = False,
 ) -> list[rdDeprotect.DeprotectData]:
     """Return the deprotection rules used by :func:`deprotect_smiles`.
 
-    The list starts with the 21 rxnpipeline custom rules (when
-    *include_custom* is True), followed by the RDKit built-in rules.
+    The list starts with the 22 rxnpipeline custom rules (when
+    *include_custom* is True), then the 3 opt-in aromatic-N alkyl rules
+    (when *include_aromatic_n_alkyl* is True), then the RDKit built-in rules.
     Custom rules run first so that multi-step protecting groups (e.g. Acm)
     are removed before a built-in rule can partially match them.
 
@@ -237,13 +280,21 @@ def get_deprotections(
         group of products made from p-anisidine and other
         N-(4-methoxyphenyl) amines.  Turn it on only when PMP really is a
         protecting group to remove.
+    include_aromatic_n_alkyl : bool, default False
+        Add the rxnpipeline rules that remove benzyl (Bn),
+        para-methoxybenzyl (PMB) and methoxymethyl (MOM) from aromatic ring
+        nitrogens (:data:`AROMATIC_N_ALKYL_RULES`).  They are off by default
+        because they also undo ``sn2_nheterocycle`` products made from
+        benzyl, PMB and MOM halides, and N-benzyl azoles in building blocks
+        are often permanent.  Ignored when *include_custom* is False.
 
     Returns
     -------
     list[rdDeprotect.DeprotectData]
         22 built-in rules by default, plus 2 with ``include_n_acyl=True``
-        and 1 with ``include_pmp=True`` (25 with both); plus 21 custom rules
-        when *include_custom* is True.
+        and 1 with ``include_pmp=True`` (25 with both); plus 22 custom rules
+        when *include_custom* is True, and 3 more with
+        ``include_aromatic_n_alkyl=True``.
     """
     excluded: set[tuple[str, str]] = set()
     if not include_n_acyl:
@@ -261,7 +312,8 @@ def get_deprotections(
     # (acetamide amine) rule, when that rule is enabled, which would strip the
     # NHC(=O)CH3 part of the Acm group and leave an unrecognised S-CH2-NH2
     # fragment.
-    return list(_CUSTOM_DEPROTECTIONS) + builtin
+    optional = list(_AROMATIC_N_ALKYL_DEPROTECTIONS) if include_aromatic_n_alkyl else []
+    return list(_CUSTOM_DEPROTECTIONS) + optional + builtin
 
 
 def deprotect_smiles(
@@ -403,4 +455,10 @@ def _uncap_smiles(smiles: str) -> str:
     return Chem.MolToSmiles(rw, canonical=True, isomericSmiles=True)
 
 
-__all__ = ["N_ACYL_RULES", "PMP_RULES", "deprotect_smiles", "get_deprotections"]
+__all__ = [
+    "AROMATIC_N_ALKYL_RULES",
+    "N_ACYL_RULES",
+    "PMP_RULES",
+    "deprotect_smiles",
+    "get_deprotections",
+]

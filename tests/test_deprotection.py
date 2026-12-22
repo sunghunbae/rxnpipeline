@@ -18,9 +18,9 @@ def test_get_deprotections_includes_builtin_and_custom():
     full = get_deprotections(include_custom=True)
     builtin_only = get_deprotections(include_custom=False)
     assert len(builtin_only) == 22  # 25 built-in minus N-Ac, N-Bz and N-PMP
-    assert len(full) == 21 + 22
+    assert len(full) == 22 + 22
     # Custom rules first (for ordering), built-in after.
-    for a, b in zip(full[21:], builtin_only, strict=True):
+    for a, b in zip(full[22:], builtin_only, strict=True):
         assert a.abbreviation == b.abbreviation
 
 
@@ -109,7 +109,7 @@ def test_post_enumeration_amide_coupling_keeps_amide():
 
 
 def test_custom_classes_cover_thiol_acid_amine_alcohol():
-    custom = get_deprotections(include_custom=True)[:21]
+    custom = get_deprotections(include_custom=True)[:22]
     classes = {d.deprotection_class for d in custom}
     assert classes == {"thiol", "acid", "amine", "alcohol"}
 
@@ -257,6 +257,15 @@ def test_post_enumeration_deprotect():
         ("c1ccc(C(c2ccccc2)(c2ccccc2)n2cccn2)cc1", "c1cn[nH]c1"),  # Trt-pyrazole
         ("c1ccc(C(c2ccccc2)(c2ccccc2)n2ccnc2)cc1", "c1c[nH]cn1"),  # Trt-imidazole
         ("c1ccc(C(c2ccccc2)(c2ccccc2)n2ccnn2)cc1", "c1c[nH]nn1"),  # Trt-triazole
+        # THP on ring N removed by aromatic-N THP rule (on by default)
+        ("c1cnn(C2CCCCO2)c1", "c1cn[nH]c1"),  # THP-pyrazole
+        ("c1ccc2c(c1)cnn2C1CCCCO1", "c1ccc2[nH]ncc2c1"),  # THP-indazole
+        ("c1ccc2c(c1)ncn2C1CCCCO1", "c1ccc2[nH]cnc2c1"),  # THP-benzimidazole
+        ("c1nnn(C2CCCCO2)n1", "c1nn[nH]n1"),  # THP-tetrazole
+        # Bn, PMB and MOM on ring N are opt-in: kept by default
+        ("c1ccc(Cn2cccn2)cc1", "c1ccc(Cn2cccn2)cc1"),
+        ("COc1ccc(Cn2cccn2)cc1", "COc1ccc(Cn2cccn2)cc1"),
+        ("COCn1cccn1", "COCn1cccn1"),
         # carbonates are not esters of a carboxylic acid: kept
         ("COC(=O)OC", "COC(=O)OC"),
         ("CCOC(=O)OCC", "CCOC(=O)OCC"),
@@ -278,6 +287,56 @@ def test_aromatic_n_protecting_groups_restore_nh(protected, expected):
     assert out is not None
     assert Chem.MolFromSmiles(out) is not None
     assert canon(out) == canon(expected)
+
+
+@pytest.mark.parametrize(
+    ("protected", "expected"),
+    [
+        ("c1ccc(Cn2cccn2)cc1", "c1cn[nH]c1"),  # Bn-pyrazole
+        ("c1ccc(Cn2ccc3ccccc32)cc1", "c1ccc2[nH]ccc2c1"),  # Bn-indole
+        ("c1ccc(Cn2ccnc2)cc1", "c1c[nH]cn1"),  # Bn-imidazole
+        ("COc1ccc(Cn2cccn2)cc1", "c1cn[nH]c1"),  # PMB-pyrazole
+        ("COc1ccc(Cn2nnc(-c3ccccc3)n2)cc1", "c1ccc(-c2nn[nH]n2)cc1"),  # PMB-tetrazole
+        ("COc1ccc(Cn2ncc3ccccc32)cc1", "c1ccc2[nH]ncc2c1"),  # PMB-indazole
+        ("COCn1cccn1", "c1cn[nH]c1"),  # MOM-pyrazole
+        ("COCn1cnc2ccccc21", "c1ccc2[nH]cnc2c1"),  # MOM-benzimidazole
+        # not matched: ring N next to C=O (pyridone, quinazolinedione), other
+        # benzyl substitution, N-alkyl that is not a protecting group
+        ("O=c1ccccn1Cc1ccccc1", "O=c1ccccn1Cc1ccccc1"),
+        ("O=c1[nH]c2ccccc2c(=O)n1Cc1ccccc1", "O=c1[nH]c2ccccc2c(=O)n1Cc1ccccc1"),
+        ("Cc1ccc(Cn2cccn2)cc1", "Cc1ccc(Cn2cccn2)cc1"),
+        ("CCn1cccn1", "CCn1cccn1"),
+        # aliphatic N-benzyl is still removed by the RDKit rule
+        ("c1ccc(CN2CCCC2)cc1", "C1CCNC1"),
+    ],
+)
+def test_aromatic_n_alkyl_rules_opt_in(protected, expected):
+    from rxnpipeline import AROMATIC_N_ALKYL_RULES
+
+    rules = get_deprotections(include_aromatic_n_alkyl=True)
+    assert len(rules) == 22 + 3 + 22
+    assert {d.full_name for d in rules[22:25]} == AROMATIC_N_ALKYL_RULES
+    # ignored without the custom rules
+    assert len(get_deprotections(include_custom=False, include_aromatic_n_alkyl=True)) == 22
+    out = deprotect_smiles(protected, rules)
+    assert out is not None
+    assert canon(out) == canon(expected)
+
+
+@pytest.mark.parametrize(
+    "halide", ["BrCc1ccccc1", "COc1ccc(CCl)cc1", "COCCl"], ids=["BnBr", "PMBCl", "MOMCl"]
+)
+def test_default_rules_keep_sn2_nheterocycle_products(halide):
+    """N-alkyl azoles made by sn2_nheterocycle survive default deprotection."""
+    with ReactionEnumerator(reaction_list=["sn2_nheterocycle"], n_cores=1) as enumerator:
+        results = enumerator.enumerate_pair("c1cc[nH]n1", halide)
+    products = {p for r in results for p in r.products}
+    assert products
+    for p in products:
+        assert canon(deprotect_smiles(p)) == canon(p)
+        assert canon(
+            deprotect_smiles(p, get_deprotections(include_aromatic_n_alkyl=True))
+        ) == canon("c1cc[nH]n1")
 
 
 def test_module_import_standalone():
