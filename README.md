@@ -548,11 +548,9 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
 
     result = (
         ReactionPipeline(acids, n_cores=8)  # 8 workers for every step below
-        .react(amines, reaction_list=["amide_coupling"])  # acids x amines
-        .deprotect()   # e.g. Boc removed from the amide products
+        .react(amines, reaction_list=["amide_coupling"], deprotect=True)  # acids x amines
         .unique()      # one record per deprotected structure
-        .react(amines, reaction_list=["snar_amine"])
-        .deprotect()
+        .react(amines, reaction_list=["snar_amine"], deprotect=True)
         .unique()
         .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
                 name="heavy_atoms<=35")
@@ -561,7 +559,7 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
         .write_smi("/data/out/products.smi")
     )
     print(result)          # ReactionPipeline(n=..., records=..., steps=...)
-    print(result.history)  # ['react(amide_coupling)', 'deprotect', 'unique', ...]
+    print(result.history)  # ['react(amide_coupling; deprotect)', 'unique', ...]
     library = result.to_dict()  # {smiles: name}
 ```
 
