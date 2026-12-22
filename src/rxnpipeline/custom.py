@@ -31,6 +31,8 @@ from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 from smartreact import ReactionResult
 
+from ._utils import _exc_text
+
 RDLogger.DisableLog("rdApp.*")  # type: ignore[attr-defined]
 
 logger = logging.getLogger(__name__)
@@ -69,13 +71,23 @@ def compile_reactions(
     return compiled
 
 
-def _run_both_orders(rxn: AllChem.ChemicalReaction, m1: Chem.Mol, m2: Chem.Mol) -> set[str]:
-    """Canonical isomeric SMILES of every product of *rxn* on (m1, m2) and (m2, m1)."""
+def _run_both_orders(
+    name: str, rxn: AllChem.ChemicalReaction, a: str, b: str, m1: Chem.Mol, m2: Chem.Mol
+) -> set[str]:
+    """Canonical isomeric SMILES of every product of *rxn* on (m1, m2) and (m2, m1).
+
+    *a* and *b* are the SMILES of *m1* and *m2*, used in warnings.  An RDKit
+    error in one orientation, or a product that cannot be written as SMILES,
+    is logged with the reaction name and reactant SMILES and skipped.
+    """
     products: set[str] = set()
-    for args in ((m1, m2), (m2, m1)):
+    for args, smis in (((m1, m2), (a, b)), ((m2, m1), (b, a))):
         try:
             outcomes = rxn.RunReactants(args)
-        except Exception:
+        except Exception as exc:  # RDKit errors are untyped; logged with the SMILES, never silent
+            logger.warning(
+                "Custom reaction %r failed on %s + %s: %s", name, smis[0], smis[1], _exc_text(exc)
+            )
             continue
         for outcome in outcomes or ():
             for pmol in outcome or ():
@@ -83,14 +95,19 @@ def _run_both_orders(rxn: AllChem.ChemicalReaction, m1: Chem.Mol, m2: Chem.Mol) 
                     continue
                 try:
                     smiles = Chem.MolToSmiles(pmol, canonical=True, isomericSmiles=True)
-                except Exception:
-                    smiles = ""
+                    problem = "" if smiles else "empty SMILES"
+                except Exception as exc:  # logged with the reactant SMILES below
+                    smiles, problem = "", _exc_text(exc)
                 if smiles:
                     products.add(smiles)
                 else:
-                    logger.error(
-                        "Custom reaction produced an invalid product from %s",
-                        [Chem.MolToSmiles(m) for m in args],
+                    logger.warning(
+                        "Custom reaction %r gave a product that cannot be written as SMILES "
+                        "from %s + %s: %s",
+                        name,
+                        smis[0],
+                        smis[1],
+                        problem,
                     )
     return products
 
@@ -107,9 +124,10 @@ def _run_pairs(
                 mols[s] = Chem.MolFromSmiles(s)
         m1, m2 = mols[a], mols[b]
         if m1 is None or m2 is None:
+            logger.warning("Skipping pair %s + %s: cannot parse %s", a, b, a if m1 is None else b)
             continue
         for name, rxn in reactions:
-            products = _run_both_orders(rxn, m1, m2)
+            products = _run_both_orders(name, rxn, a, b, m1, m2)
             if products:
                 results.append(
                     ReactionResult(
@@ -189,7 +207,7 @@ class CustomReactionEnumerator:
             if pool is not None:
                 self._pool = None
                 pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
+        except Exception:  # noqa: S110 - interpreter shutdown in __del__; nothing to report to
             pass
 
     def enumerate_pair(self, a: str, b: str) -> list[ReactionResult]:

@@ -48,7 +48,7 @@ from collections.abc import Sequence
 from rdkit import Chem, RDLogger
 from rdkit.Chem import rdDeprotect
 
-from ._utils import _smiles_problem
+from ._utils import _exc_text, _smiles_problem
 
 RDLogger.DisableLog("rdApp.*")  # type: ignore[attr-defined]
 
@@ -356,8 +356,12 @@ def deprotect_smiles(
         return None
     if deprotections is None:
         deprotections = get_deprotections()
-    mol = rdDeprotect.Deprotect(mol, deprotections)
-    out = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+    try:
+        mol = rdDeprotect.Deprotect(mol, deprotections)
+        out = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True)
+    except Exception as exc:  # RDKit errors are untyped; logged with the SMILES, never silent
+        logger.warning("Deprotection of %s failed: %s", smiles, _exc_text(exc))
+        return None
     problem = _smiles_problem(out)
     if problem:
         logger.warning("Deprotection of %s gave an invalid molecule %s (%s)", smiles, out, problem)
@@ -387,12 +391,27 @@ def _predeprotect_and_cap(
     warning) when the deprotected structure is not a valid molecule, e.g.
     RDKit's Acetal/Ketal rule opening a 2-alkoxychromane breaks the benzene
     ring (``non-ring atom marked aromatic``); :func:`deprotect_smiles`
-    rejects the same structures.  Stereochemistry (R/S and E/Z) is preserved.
+    rejects the same structures.  An unparseable *smiles*, or an RDKit error
+    while deprotecting or capping, is logged with the SMILES and *smiles* is
+    returned unchanged.  Stereochemistry (R/S and E/Z) is preserved.
     """
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
+        logger.warning("Could not parse SMILES for pre-deprotection, kept as is: %s", smiles)
+        return smiles
+    try:
+        return _deprotect_and_cap_mol(smiles, mol, rules)
+    except Exception as exc:  # RDKit errors are untyped; logged with the SMILES, never silent
+        logger.warning(
+            "Pre-deprotection of %s failed (%s); kept it protected", smiles, _exc_text(exc)
+        )
         return smiles
 
+
+def _deprotect_and_cap_mol(
+    smiles: str, mol: Chem.Mol, rules: Sequence[rdDeprotect.DeprotectData]
+) -> str:
+    """Body of :func:`_predeprotect_and_cap` for the parsed *mol* of *smiles*."""
     # Tag every heavy atom so we can compare H counts after deprotection.
     rw = Chem.RWMol(mol)
     for atom in rw.GetAtoms():
@@ -450,10 +469,24 @@ def _predeprotect_and_cap(
 
 
 def _uncap_smiles(smiles: str) -> str:
-    """Remove every ``[Xe]`` cap atom and restore the hydrogen it replaced."""
+    """Remove every ``[Xe]`` cap atom and restore the hydrogen it replaced.
+
+    Raises ``ValueError`` naming *smiles* when it cannot be parsed or the
+    uncapped structure is not a valid molecule.
+    """
+    if "Xe" not in smiles:
+        return smiles  # nothing capped
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        return smiles
+        raise ValueError(f"cannot uncap {smiles!r}: {_smiles_problem(smiles)}")
+    try:
+        return _uncap_mol(mol)
+    except Exception as exc:  # RDKit errors are untyped; re-raised with the SMILES
+        raise ValueError(f"cannot uncap {smiles!r}: {_exc_text(exc)}") from exc
+
+
+def _uncap_mol(mol: Chem.Mol) -> str:
+    """Body of :func:`_uncap_smiles` for a parsed molecule."""
     rw = Chem.RWMol(mol)
     to_remove: list[int] = []
     for atom in rw.GetAtoms():

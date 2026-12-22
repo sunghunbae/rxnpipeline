@@ -34,7 +34,7 @@ from smartreact.cleaning import clean_smiles
 from tqdm.auto import tqdm
 
 from ._keys import Keys, all_categories, compute_keys, rules_fingerprint
-from ._utils import _map_in_order, _prepare_output, _resolve_n_cores
+from ._utils import _exc_text, _map_in_order, _prepare_output, _resolve_n_cores
 
 __all__ = ["BBLibrary"]
 
@@ -161,9 +161,18 @@ def _read_sdf(
             bar.update(n)
 
 
-def _clean_chunk(smiles: list[str]) -> list[str | None]:
-    """:func:`clean_smiles` of every SMILES in *smiles* (worker function)."""
-    return [clean_smiles(s) for s in smiles]
+def _clean_one(smiles: str) -> tuple[str | None, str]:
+    """``(cleaned SMILES or None, reason it failed or "")`` of one SMILES."""
+    try:
+        cleaned = clean_smiles(smiles)
+    except Exception as exc:  # returned to the caller, which logs it with the SMILES
+        return None, _exc_text(exc)
+    return cleaned, "" if cleaned is not None else "unparseable"
+
+
+def _clean_chunk(smiles: list[str]) -> list[tuple[str | None, str]]:
+    """:func:`_clean_one` of every SMILES in *smiles* (worker function)."""
+    return [_clean_one(s) for s in smiles]
 
 
 def _merge_entries(
@@ -501,7 +510,8 @@ class BBLibrary(Mapping[str, str]):
                     if name_column is not None and name_column < len(parts):
                         name = parts[name_column]
                     mol = Chem.MolFromSmiles(smi) if smi else None
-                    yield f"line {lineno}", _to_smiles(mol), name, lab
+                    where = f"line {lineno}" if mol is not None else f"line {lineno} ({smi!r})"
+                    yield where, _to_smiles(mol), name, lab
 
         lab = _check_label(_default_label(path) if label is None else label)
         library, labels = dict(self._library), dict(self._labels)
@@ -981,13 +991,18 @@ class BBLibrary(Mapping[str, str]):
         with tqdm(total=len(smiles), unit="mol", desc=desc, disable=not progress) as bar:
             results = _map_in_order(_clean_chunk, chunks, n_workers)
             for chunk, cleaned_chunk in zip(chunks, results, strict=True):
-                for smi, c in zip(chunk, cleaned_chunk, strict=True):
+                for smi, (c, why) in zip(chunk, cleaned_chunk, strict=True):
                     name, lab = self._library[smi], labels[smi]
                     count = counts[lab]
                     count[0] += 1
                     if c is None:
                         count[2] += 1
-                        logger.warning("Dropped unparseable %s '%s': %s", lab, name, smi)
+                        if why == "unparseable":
+                            logger.warning("Dropped unparseable %s '%s': %s", lab, name, smi)
+                        else:
+                            logger.warning(
+                                "Dropped %s '%s' (clean_smiles failed: %s): %s", lab, name, why, smi
+                            )
                         continue
                     if c in cleaned:
                         count[3] += 1

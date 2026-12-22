@@ -90,6 +90,7 @@ from tqdm.auto import tqdm
 
 from ._keys import Keys, all_categories, compute_keys, needed_categories
 from ._utils import (
+    _exc_text,
     _map_in_order,
     _prepare_output,
     _resolve_n_cores,
@@ -382,6 +383,38 @@ def _stored_keys(library: Mapping[str, str]) -> dict[str, Keys]:
     return library._keys if isinstance(library, BBLibrary) else {}
 
 
+def _enumeration_error(
+    label: str,
+    chunk: list[tuple[str, str]],
+    exc: BaseException,
+    run: Callable[[list[tuple[str, str]], bool], object],
+    cap_map_a: Mapping[str, str],
+    cap_map_b: Mapping[str, str],
+) -> RuntimeError:
+    """Error naming the reactant pair of *chunk* that makes *run* fail.
+
+    The pairs are re-run one at a time, serially; when none fails alone (e.g.
+    a worker process died), the error names the chunk's first and last pairs.
+    Capped SMILES are mapped back to the original building blocks.
+    """
+
+    def show(pair: tuple[str, str]) -> str:
+        a, b = pair
+        return f"{cap_map_a.get(a, a)!r} + {cap_map_b.get(b, b)!r}"
+
+    for pair in chunk:
+        try:
+            run([pair], False)
+        except Exception as pair_exc:  # re-raised below with the reactant SMILES
+            return RuntimeError(
+                f"{label}: enumeration failed for {show(pair)}: {_exc_text(pair_exc)}"
+            )
+    return RuntimeError(
+        f"{label}: enumeration of {len(chunk)} pairs ({show(chunk[0])} ... {show(chunk[-1])}) "
+        f"failed with {_exc_text(exc)}; no single pair fails when run alone"
+    )
+
+
 def _canonical(smiles: str, role: str) -> str:
     """Canonical isomeric SMILES of *smiles*; ``ValueError`` naming *role* if unparseable."""
     mol = Chem.MolFromSmiles(smiles) if smiles else None
@@ -614,7 +647,16 @@ class ReactionPipeline:
         name : str
             Label recorded in :attr:`history`.
         """
-        kept = {s: n for s, n in self._library.items() if predicate(s, n)}
+        kept: dict[str, str] = {}
+        for s, n in self._library.items():
+            try:
+                keep = predicate(s, n)
+            except Exception as exc:  # re-raised with the molecule that caused it
+                raise RuntimeError(
+                    f"{name}: predicate failed for {n!r} {s!r}: {_exc_text(exc)}"
+                ) from exc
+            if keep:
+                kept[s] = n
         logger.info("%s: kept %d of %d molecules", name, len(kept), len(self._library))
         return self._next(name, kept)
 
@@ -971,15 +1013,14 @@ class ReactionPipeline:
                 if custom
                 else None
             )
-            # Chunks are cut here rather than inside the enumerator so the bar
-            # advances only after a chunk's pairs are actually processed.
-            while chunk := list(itertools.islice(pairs, chunk_size)):
+
+            def run_chunk(chunk: list[tuple[str, str]], par: bool) -> list[ReactionResult]:
                 results: list[ReactionResult] = []
                 if enumerator is not None:
                     results.extend(
                         enumerator.enumerate_pairs_lazy(
                             pairs=chunk,
-                            parallel=parallel,
+                            parallel=par,
                             clean_smiles=False,
                             precomputed_keys=precomputed,
                             chunk_size=len(chunk),
@@ -987,11 +1028,22 @@ class ReactionPipeline:
                         )
                     )
                 if custom_enumerator is not None:
-                    results.extend(custom_enumerator.enumerate_pairs(chunk, parallel=parallel))
+                    results.extend(custom_enumerator.enumerate_pairs(chunk, parallel=par))
                     if enumerator is not None:
                         order = {pair: i for i, pair in enumerate(chunk)}
                         # stable sort: bundled results stay ahead of custom ones
                         results.sort(key=lambda r: order[(r.reactant_a, r.reactant_b)])
+                return results
+
+            # Chunks are cut here rather than inside the enumerator so the bar
+            # advances only after a chunk's pairs are actually processed.
+            while chunk := list(itertools.islice(pairs, chunk_size)):
+                try:
+                    results = run_chunk(chunk, parallel)
+                except Exception as exc:  # re-raised with the failing reactant SMILES
+                    raise _enumeration_error(
+                        label, chunk, exc, run_chunk, cap_map_a, cap_map_b
+                    ) from exc
                 for result in results:
                     n_hits += 1
                     a_name = library_a[result.reactant_a]
@@ -1001,13 +1053,19 @@ class ReactionPipeline:
                     orig_a = cap_map_a.get(result.reactant_a, result.reactant_a)
                     orig_b = cap_map_b.get(result.reactant_b, result.reactant_b)
                     for product in result.products:
-                        final_product = _uncap_smiles(product) if deprotect else product
+                        final_product = product
+                        uncap_problem: str | None = None
+                        if deprotect:
+                            try:
+                                final_product = _uncap_smiles(product)
+                            except ValueError as exc:  # counted and logged as invalid below
+                                uncap_problem = str(exc)
                         if final_product in products:
                             n_dup += 1
                         elif final_product in invalid:
                             n_invalid_records += 1
                             continue
-                        elif problem := _smiles_problem(final_product):
+                        elif problem := uncap_problem or _smiles_problem(final_product):
                             invalid.add(final_product)
                             n_invalid_records += 1
                             logger.warning(
@@ -1139,7 +1197,13 @@ class ReactionPipeline:
         Records whose final structure is not in the returned mapping are dropped.
         """
         label = name or getattr(step, "__name__", "pipe")
-        result = step(dict(self._library))
+        try:
+            result = step(dict(self._library))
+        except Exception as exc:  # re-raised with the step name and library size
+            raise RuntimeError(
+                f"pipe step {label!r} failed on a library of {len(self._library)} molecules: "
+                f"{_exc_text(exc)}"
+            ) from exc
         if not isinstance(result, Mapping):
             raise TypeError(
                 f"pipe step {label!r} must return a Mapping[str, str], got {type(result).__name__}"

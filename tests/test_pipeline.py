@@ -1329,3 +1329,142 @@ def test_react_deprotections_without_deprotect_raises():
     p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False)
     with pytest.raises(ValueError, match="deprotections requires deprotect"):
         p.react({BOC_PIPERAZINE: "BocPip"}, reaction_list=AMIDE, deprotections=get_deprotections())
+
+
+# --------------------------------------------------------------------------- #
+# Error handling: failures name the molecule (or reactant pair) that caused them
+# --------------------------------------------------------------------------- #
+CUSTOM_AMIDE = Reaction("custom_amide", "[C:1](=O)[OH].[N;!H0:2]>>[C:1](=O)[N:2]")
+
+
+def test_uncap_smiles_passes_uncapped_and_names_bad_smiles():
+    from rxnpipeline.deprotection import _uncap_smiles
+
+    assert _uncap_smiles("CCN") == "CCN"
+    assert _uncap_smiles("CC[Xe]") == "CC"  # the cap goes, its H comes back
+    with pytest.raises(ValueError, match=r"cannot uncap 'C\[Xe\]c1cc'"):
+        _uncap_smiles("C[Xe]c1cc")
+
+
+def test_deprotection_rdkit_errors_are_logged_with_smiles(monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    import rxnpipeline.deprotection as dp_mod
+
+    rules = get_deprotections()
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.deprotection"):
+        assert dp_mod._predeprotect_and_cap("C1CC", rules) == "C1CC"
+    assert "Could not parse SMILES for pre-deprotection, kept as is: C1CC" in caplog.text
+
+    def boom(mol, rules):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dp_mod, "rdDeprotect", SimpleNamespace(Deprotect=boom))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.deprotection"):
+        assert dp_mod._predeprotect_and_cap(BOC_PIPERAZINE, rules) == BOC_PIPERAZINE
+        assert dp_mod.deprotect_smiles(BOC_PIPERAZINE, rules) is None
+    assert f"Pre-deprotection of {BOC_PIPERAZINE} failed (RuntimeError: boom)" in caplog.text
+    assert f"Deprotection of {BOC_PIPERAZINE} failed: RuntimeError: boom" in caplog.text
+
+
+def test_filter_error_names_the_molecule():
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False)
+
+    def bad(smi, name):
+        raise KeyError("x")
+
+    with pytest.raises(RuntimeError, match="bad: predicate failed for 'acid'") as err:
+        p.filter(bad, name="bad")
+    assert repr(NICOTINIC_ACID) in str(err.value)
+    assert isinstance(err.value.__cause__, KeyError)
+
+
+def test_pipe_error_names_the_step():
+    p = ReactionPipeline({NICOTINIC_ACID: "acid"}, progress=False)
+
+    def step(library):
+        raise ValueError("nope")
+
+    with pytest.raises(
+        RuntimeError, match="pipe step 'step' failed on a library of 1 molecules: ValueError: nope"
+    ):
+        p.pipe(step)
+
+
+def test_react_enumeration_error_names_original_reactants(monkeypatch):
+    """The failing pair is found by re-running pairs alone; capped SMILES map back."""
+    real = pipeline_mod.CustomReactionEnumerator.enumerate_pairs
+
+    def fake(self, pairs, parallel=False):
+        pairs = list(pairs)
+        if any("Xe" in b for _, b in pairs):
+            raise ValueError("bad pair")
+        return real(self, pairs, parallel=parallel)
+
+    monkeypatch.setattr(pipeline_mod.CustomReactionEnumerator, "enumerate_pairs", fake)
+    p = ReactionPipeline({NICOTINIC_ACID: "acid", ACETIC_ACID: "AcOH"}, progress=False)
+    with pytest.raises(RuntimeError) as err:
+        p.react({BOC_PIPERAZINE: "BocPip"}, reaction_list=CUSTOM_AMIDE, deprotect=True)
+    msg = str(err.value)
+    assert "enumeration failed for" in msg
+    assert f"{NICOTINIC_ACID!r} + {BOC_PIPERAZINE!r}: ValueError: bad pair" in msg
+    assert isinstance(err.value.__cause__, ValueError)
+
+
+def test_react_enumeration_error_when_no_single_pair_fails(monkeypatch):
+    def fake(self, pairs, parallel=False):
+        if len(list(pairs)) > 1:
+            raise RuntimeError("worker died")
+        return []
+
+    monkeypatch.setattr(pipeline_mod.CustomReactionEnumerator, "enumerate_pairs", fake)
+    p = ReactionPipeline({NICOTINIC_ACID: "acid", ACETIC_ACID: "AcOH"}, progress=False)
+    with pytest.raises(RuntimeError, match="no single pair fails when run alone") as err:
+        p.react({ETHYLAMINE: "EtNH2"}, reaction_list=CUSTOM_AMIDE)
+    assert "enumeration of 2 pairs" in str(err.value)
+    assert "RuntimeError: worker died" in str(err.value)
+
+
+def test_custom_reaction_errors_are_logged_with_smiles(caplog):
+    from rxnpipeline.custom import CustomReactionEnumerator, _run_both_orders
+
+    class Boom:
+        def RunReactants(self, args):
+            raise RuntimeError("bad")
+
+    m1, m2 = Chem.MolFromSmiles("CCO"), Chem.MolFromSmiles("CCN")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.custom"):
+        assert _run_both_orders("rx", Boom(), "CCO", "CCN", m1, m2) == set()
+        with CustomReactionEnumerator({"rx": CUSTOM_AMIDE.smarts}, n_cores=1) as enum:
+            assert enum.enumerate_pair("C1CC", "CCN") == []
+    assert "Custom reaction 'rx' failed on CCO + CCN: RuntimeError: bad" in caplog.text
+    assert "Custom reaction 'rx' failed on CCN + CCO: RuntimeError: bad" in caplog.text
+    assert "Skipping pair C1CC + CCN: cannot parse C1CC" in caplog.text
+
+
+def test_clean_logs_clean_smiles_error_with_smiles(monkeypatch, caplog):
+    import rxnpipeline.buildingblock as bb
+
+    real = bb.clean_smiles
+
+    def fake(smiles):
+        if smiles == "CCO":
+            raise RuntimeError("weird")
+        return real(smiles)
+
+    monkeypatch.setattr(bb, "clean_smiles", fake)
+    lib = BBLibrary.from_dict({"CCO": "ethanol", "CCN": "ethylamine"})
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        cleaned = lib.clean(n_cores=1, progress=False)
+    assert cleaned.get_library() == {"CCN": "ethylamine"}
+    assert "'ethanol' (clean_smiles failed: RuntimeError: weird): CCO" in caplog.text
+
+
+def test_append_smiles_warning_shows_unparseable_smiles(tmp_path, caplog):
+    smi = tmp_path / "bb.smi"
+    smi.write_text("CCN amine\nC1CC bad\n")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        lib = BBLibrary().append_smiles(smi)
+    assert lib.get_library() == {"CCN": "amine"}
+    assert "Skipping line 2 ('C1CC') in" in caplog.text

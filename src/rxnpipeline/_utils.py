@@ -41,6 +41,12 @@ def _prepare_output(path: str | Path) -> Path:
     return p
 
 
+def _exc_text(exc: BaseException) -> str:
+    """``"ExcType: first line of the message"`` for log and error messages."""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg.splitlines()[0]}" if msg else type(exc).__name__
+
+
 def _smiles_problem(smiles: str) -> str | None:
     """None if RDKit parses *smiles*, otherwise why it does not (RDKit's own log is muted)."""
     with BlockLogs():
