@@ -147,6 +147,17 @@ def test_clean_parallel_equals_serial_and_keeps_input(monkeypatch):
     assert list(lib.items()) == before
 
 
+def test_clean_rejects_smiles_that_become_unparseable(caplog):
+    # Upstream clean_smiles neutralises the cyclopentadienide anion
+    # [c-]1cccc1 -> c1cccc1, which can't be kekulised; it must be rejected.
+    lib = BBLibrary.from_dict({"O=C(O)[c-]1cccc1": "cpd_acid", "CCO": "ethanol"})
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.buildingblock"):
+        cleaned = lib.clean(progress=False)
+    assert "cpd_acid" not in cleaned.get_names()
+    assert cleaned.get_library() == {"CCO": "ethanol"}
+    assert "clean_smiles produced an unparseable result" in caplog.text
+
+
 # --------------------------------------------------------------------------- #
 # save / load
 # --------------------------------------------------------------------------- #

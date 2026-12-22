@@ -167,7 +167,14 @@ def _clean_one(smiles: str) -> tuple[str | None, str]:
         cleaned = clean_smiles(smiles)
     except Exception as exc:  # returned to the caller, which logs it with the SMILES
         return None, _exc_text(exc)
-    return cleaned, "" if cleaned is not None else "unparseable"
+    if cleaned is None:
+        return None, "unparseable"
+    # Upstream cleaning (neutralise, strip salts, …) can produce SMILES that
+    # RDKit cannot parse back, e.g. neutralising the cyclopentadienide anion
+    # [c-]1cccc1 gives c1cccc1 which fails kekulisation.  Reject those.
+    if Chem.MolFromSmiles(cleaned) is None:
+        return None, "clean_smiles produced an unparseable result"
+    return cleaned, ""
 
 
 def _clean_chunk(smiles: list[str]) -> list[tuple[str | None, str]]:
