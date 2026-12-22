@@ -425,6 +425,22 @@ occasionally undo a bond the reaction just formed (e.g. the methyl-ester
 rule hydrolysing an esterification product).  `deprotect=True` avoids this
 by construction.
 
+On the bundled test libraries (15 × 14 building blocks, 37 reactions):
+
+| | `react().deprotect()` | `react(deprotect=True)` |
+| --- | --- | --- |
+| **Single step** | 109 products, 0.80 s | 111 products, 0.67 s |
+| **Two-step pipeline** | 249 products, 3.19 s | 234 products, 2.42 s |
+
+The single-step gain (+2 net products) comes from 9 conflict cases
+(esterification, reductive amination, Mitsunobu, SNAr alcohol with benzyl
+alcohol) where `deprotect()` hydrolysed the bond the reaction just formed;
+`react(deprotect=True)` keeps those products intact.  The two-step pipeline
+has fewer products because those same conflict artefacts no longer appear as
+spurious intermediates that generate extra second-step products.
+On the `reaction_pipeline` notebook demo (3 acids × 6 amines, amide coupling
+→ SNAr), both approaches produce identical final products (111 / 111).
+
 ```python
 from rxnpipeline import deprotect_smiles, get_deprotections
 
