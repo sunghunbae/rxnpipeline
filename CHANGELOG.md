@@ -2,6 +2,17 @@
 
 This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- `ReactionPipeline.property(*, n_cores=None, progress=None)` method that computes and caches molecular properties (`PROPERTY_COLUMNS`: MW, heavy atoms, rotatable bonds, TPSA, QED, LogP, HBD, HBA) for all current structures in the pipeline. Call it before `write_csv()` or `write_sdf()` to include the property columns in the output
+
+### Changed
+
+- `write_csv()` and `write_sdf()` no longer accept a `properties` parameter. Property columns are included automatically when the property cache is non-empty (i.e. when `property()` has been called), and omitted otherwise. The `n_cores` and `progress` parameters on `write_csv()` are removed (they were only used for property computation); `write_sdf()` retains them for molblock computation
+- Version is now managed via `[tool.pixi.workspace] version` in `pyproject.toml` (static) instead of dynamically from `__init__.py` via hatch
+
 ## [0.2.0] - Unreleased
 
 ### Added

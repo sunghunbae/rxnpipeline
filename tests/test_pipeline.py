@@ -15,6 +15,7 @@ from rxnpipeline._utils import _task_size
 from rxnpipeline.pipeline import (
     CSV_COLUMNS,
     PROPERTY_COLUMNS,
+    _FIRST_PROPERTY,
     BBLibrary,
     ProductRecord,
     Reaction,
@@ -398,30 +399,33 @@ def test_pipeline_settings_are_shared_by_every_step(acids, amines, monkeypatch, 
     assert calls[0][2]["n_cores"] == 1 and calls[0][2]["progress"] is False  # override
     step.react(amines, reaction_list=AMIDE)
     assert calls[-1][2]["n_cores"] == 3
-    step.write_csv(tmp_path / "a.csv")
-    # a new pipeline (own property cache), so write_sdf computes its properties
+    step.property()  # uses pipeline n_cores=3
+    assert used == [(3, False)]
+    # a new pipeline with its own property cache
     other = ReactionPipeline(acids, n_cores=3, progress=False).react(amines, reaction_list=AMIDE)
-    other.write_sdf(tmp_path / "a.sdf", n_cores=2, progress=True)
+    other.property(n_cores=2, progress=True)
     assert used == [(3, False), (2, True)]
     assert (ReactionPipeline(acids).n_cores, ReactionPipeline(acids).progress) == (1, True)
 
 
 def test_parallel_properties_write_identical_files(acids, amines, tmp_path, caplog):
     p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
-    p.write_csv(tmp_path / "serial.csv").write_sdf(tmp_path / "serial.sdf")
+    p.property().write_csv(tmp_path / "serial.csv").write_sdf(tmp_path / "serial.sdf")
     # a separate pipeline, so the properties are not taken from p's cache
     q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
-    q.write_csv(tmp_path / "par.csv", n_cores=2)
-    ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).write_sdf(
-        tmp_path / "par.sdf", n_cores=2
-    )
+    q.property(n_cores=2).write_csv(tmp_path / "par.csv")
+    ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).property(
+        n_cores=2
+    ).write_sdf(tmp_path / "par.sdf")
     assert (tmp_path / "serial.csv").read_bytes() == (tmp_path / "par.csv").read_bytes()
     assert (tmp_path / "serial.sdf").read_bytes() == (tmp_path / "par.sdf").read_bytes()
     # a structure whose properties fail is reported by the calling process
     bad = p._next("bad", {"C1CC": "broken"}, ())
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
-        bad.write_csv(tmp_path / "bad.csv", n_cores=2)
+        bad.property(n_cores=2)
     assert "Property calculation skipped (unparseable SMILES): C1CC" in caplog.text
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        bad.write_csv(tmp_path / "bad.csv")
     assert "properties missing for 1 of 1 rows" in caplog.text
     # a cached failure still counts as missing in the next file
     caplog.clear()
@@ -444,23 +448,30 @@ def test_properties_are_cached_across_writes_and_steps(
     p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
     finals = list(dict.fromkeys(r.final for r in p.records))
     with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
-        p.write_csv(tmp_path / "a.csv").write_sdf(tmp_path / "a.sdf")
-    assert computed == [finals]  # write_sdf reuses the write_csv values
-    assert f"write_sdf properties: all {len(finals)} structures cached" in caplog.text
+        p.property()  # first call computes all
+    assert computed == [finals]
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.property()  # second call: everything cached
+    assert f"property: all {len(finals)} structures cached" in caplog.text
+    assert len(computed) == 1  # no new computation
+    p.write_csv(tmp_path / "a.csv").write_sdf(tmp_path / "a.sdf")
     # derived pipelines share the cache; deprotection only adds the new structures
     d = p.deprotect().unique()
-    d.write_csv(tmp_path / "d.csv")
+    d.property()
     assert set(computed[1]) == {r.final for r in d.records} - set(finals) and computed[1]
-    d.filter(lambda s, n: True, name="all").write_sdf(tmp_path / "d.sdf")
-    assert len(computed) == 2
+    d.filter(lambda s, n: True, name="all").write_csv(tmp_path / "d.csv")
+    d.write_sdf(tmp_path / "d.sdf")
+    assert len(computed) == 2  # filter reuses the cache
     # cached values give the same files as a fresh computation
     fresh = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
-    fresh.deprotect().unique().write_csv(tmp_path / "fresh.csv")
+    fresh.deprotect().unique().property().write_csv(tmp_path / "fresh.csv")
     assert (tmp_path / "d.csv").read_bytes() == (tmp_path / "fresh.csv").read_bytes()
-    # properties=False neither reads nor fills the cache
+    # without property(), write_csv omits property columns
     q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
-    q.write_csv(tmp_path / "none.csv", properties=False)
+    q.write_csv(tmp_path / "none.csv")
     assert q._properties == {} and len(computed) == 3
+    rows = read_csv(tmp_path / "none.csv")
+    assert all(c not in rows[0] for c in PROPERTY_COLUMNS)
 
 
 def test_react_progress_bar_counts_all_pairs(capsys):
@@ -819,8 +830,8 @@ def test_unique_after_deprotect_merges_records(caplog):
 def test_unique_writes_one_csv_row_per_structure(tmp_path):
     amines = {BOC_PIPERAZINE: "BocPip", canon("C1CNCCN1"): "Pip"}
     d = ReactionPipeline({NICOTINIC_ACID: "NicOH"}).react(amines, reaction_list=AMIDE).deprotect()
-    d.write_csv(tmp_path / "all.csv", properties=False)
-    d.unique().write_csv(tmp_path / "uniq.csv", properties=False)
+    d.write_csv(tmp_path / "all.csv")
+    d.unique().write_csv(tmp_path / "uniq.csv")
     assert len(read_csv(tmp_path / "all.csv")) == 2
     assert [row["name"] for row in read_csv(tmp_path / "uniq.csv")] == [d.records[0].name]
 
@@ -865,6 +876,7 @@ def test_pipe_receives_copy_and_validates_return():
 # --------------------------------------------------------------------------- #
 def test_write_csv_product_rows(acids, amines, tmp_path):
     p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    p.property()
     out = tmp_path / "nested" / "products.csv"
     assert p.write_csv(out) is p
     rows = read_csv(out)
@@ -882,7 +894,9 @@ def test_write_csv_product_rows(acids, amines, tmp_path):
 
 def test_write_csv_before_reaction(tmp_path):
     out = tmp_path / "start.csv"
-    ReactionPipeline({"CCO": "EtOH"}).write_csv(out)
+    p = ReactionPipeline({"CCO": "EtOH"})
+    p.property()
+    p.write_csv(out)
     (row,) = read_csv(out)
     assert row["name"] == "EtOH" and row["product"] == "CCO"
     assert row["reactant_a"] == row["reaction_name"] == row["deprotected"] == ""
@@ -890,14 +904,18 @@ def test_write_csv_before_reaction(tmp_path):
 
 
 def test_write_csv_without_properties(tmp_path):
+    """Without property(), property columns are omitted entirely."""
     out = tmp_path / "np.csv"
-    ReactionPipeline({"CCO": "EtOH"}).write_csv(out, properties=False)
+    ReactionPipeline({"CCO": "EtOH"}).write_csv(out)
     (row,) = read_csv(out)
-    assert all(row[c] == "" for c in PROPERTY_COLUMNS)
+    assert all(c not in row for c in PROPERTY_COLUMNS)
+    assert tuple(row) == CSV_COLUMNS[:_FIRST_PROPERTY]
 
 
 def test_write_csv_counts_missing_properties(tmp_path, caplog):
     p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {"not_a_smiles": "bad"}, "inject")
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        p.property()
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
         p.write_csv(tmp_path / "bad.csv")
     assert "properties missing for 1 of 1 rows" in caplog.text
@@ -928,6 +946,7 @@ def read_sdf(path: Path) -> list[Chem.Mol]:
 def test_write_sdf_matches_csv(acids, amines, tmp_path):
     """Every SDF record carries all CSV columns, with the same values, in order."""
     p = ReactionPipeline(acids).react(amines, reaction_list=AMIDE).deprotect()
+    p.property()
     assert any(r.deprotected for r in p.records)  # precondition: covers deprotected rows
     assert p.write_sdf(tmp_path / "nested" / "products.sdf") is p
     p.write_csv(tmp_path / "products.csv")
@@ -945,19 +964,25 @@ def test_write_sdf_matches_csv(acids, amines, tmp_path):
 
 def test_write_sdf_before_reaction_and_without_properties(tmp_path):
     out = tmp_path / "start.sdf"
-    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out)
+    p = ReactionPipeline({"CCO": "EtOH"})
+    p.property()
+    p.write_sdf(out)
     (mol,) = read_sdf(out)
     assert mol.GetProp("_Name") == mol.GetProp("name") == "EtOH"
     assert mol.GetProp("product") == "CCO" and mol.GetProp("reaction_name") == ""
     assert mol.GetProp("heavy_atoms") == "3"
 
-    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out, properties=False)
+    # without property(), property columns are omitted from SDF too
+    ReactionPipeline({"CCO": "EtOH"}).write_sdf(out)
     (mol,) = read_sdf(out)
-    assert all(mol.GetProp(c) == "" for c in PROPERTY_COLUMNS)
+    base_cols = CSV_COLUMNS[:_FIRST_PROPERTY]
+    assert list(mol.GetPropNames()) == list(base_cols)
+    assert all(not mol.HasProp(c) for c in PROPERTY_COLUMNS)
 
 
 def test_write_sdf_keeps_unparseable_records(tmp_path, caplog):
     p = ReactionPipeline({"CCO": "EtOH"}).pipe(lambda lib: {**lib, "not_a_smiles": "bad"}, "inject")
+    p.property()
     with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
         p.write_sdf(tmp_path / "bad.sdf")
     mols = read_sdf(tmp_path / "bad.sdf")
@@ -967,23 +992,25 @@ def test_write_sdf_keeps_unparseable_records(tmp_path, caplog):
     assert "properties missing for 1 of 2 records" in caplog.text
 
 
-def sdwriter_reference(p: ReactionPipeline, path: Path, properties: bool = True) -> None:
+def sdwriter_reference(p: ReactionPipeline, path: Path) -> None:
     """The file the former Chem.SDWriter-based write_sdf wrote for *p*."""
-    rows = p._output_rows(properties, None, False, "reference")
+    has_properties = bool(p._properties)
+    columns = CSV_COLUMNS if has_properties else CSV_COLUMNS[:_FIRST_PROPERTY]
+    rows = p._output_rows()
     with Chem.SDWriter(str(path)) as writer:
-        writer.SetProps(list(CSV_COLUMNS))
+        writer.SetProps(list(columns))
         for r, values in rows:
             parsed = Chem.MolFromSmiles(r.final)
             mol = Chem.Mol(parsed) if parsed is not None else Chem.Mol()
             mol.SetProp("_Name", r.name)
-            for column, value in zip(CSV_COLUMNS, values, strict=True):
+            for column, value in zip(columns, values, strict=True):
                 mol.SetProp(column, str(value))
             writer.write(mol)
 
 
-@pytest.mark.parametrize("properties", [True, False])
+@pytest.mark.parametrize("with_properties", [True, False])
 @pytest.mark.parametrize("n_cores", [1, 2])
-def test_write_sdf_is_byte_identical_to_sdwriter(acids, amines, tmp_path, properties, n_cores):
+def test_write_sdf_is_byte_identical_to_sdwriter(acids, amines, tmp_path, with_properties, n_cores):
     library = {
         "C[C@H](N)C(=O)O": "L-Ala",
         "F/C=C/Cl": "E-alkene",
@@ -994,8 +1021,10 @@ def test_write_sdf_is_byte_identical_to_sdwriter(acids, amines, tmp_path, proper
     p = ReactionPipeline(library, progress=False).pipe(lambda lib: {**lib, "C1CC": "bad"}, "inject")
     q = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).deprotect()
     for name, pipeline in (("lib", p), ("rxn", q)):
-        pipeline.write_sdf(tmp_path / f"{name}.sdf", properties=properties, n_cores=n_cores)
-        sdwriter_reference(pipeline, tmp_path / f"{name}_ref.sdf", properties)
+        if with_properties:
+            pipeline.property(n_cores=n_cores)
+        pipeline.write_sdf(tmp_path / f"{name}.sdf", n_cores=n_cores)
+        sdwriter_reference(pipeline, tmp_path / f"{name}_ref.sdf")
         assert (tmp_path / f"{name}.sdf").read_bytes() == (
             tmp_path / f"{name}_ref.sdf"
         ).read_bytes()
@@ -1017,10 +1046,11 @@ def test_molblocks_are_cached_across_writes_and_steps(acids, amines, monkeypatch
     assert computed == [finals]
     assert f"write_sdf molblocks: all {len(finals)} structures cached" in caplog.text
     assert (tmp_path / "a.sdf").read_bytes() == (tmp_path / "b.sdf").read_bytes()
-    # derived pipelines share the cache; deprotection only adds the new structures
+    # derived pipelines share the molblock cache; deprotection only adds the new structures
     d = p.deprotect().unique()
     d.write_sdf(tmp_path / "d.sdf")
-    assert set(computed[1]) == {r.final for r in d.records} - set(finals) and computed[1]
+    new_finals = {r.final for r in d.records} - set(finals)
+    assert set(computed[1]) == new_finals and computed[1]
     d.filter(lambda s, n: True, name="all").write_sdf(tmp_path / "e.sdf")
     assert len(computed) == 2
 

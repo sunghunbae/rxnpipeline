@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rxnpipeline"
-dynamic = ["version"]
+version = "0.3.0"
 description = "Multi-step reaction pipelines, custom reactions and deprotection on top of smartreact"
 readme = "README.md"
 license = "Apache-2.0"
@@ -42,9 +42,6 @@ dev = [
 Repository = "https://github.com/sunghunbae/rxnpipeline"
 smartreact = "https://github.com/MolecularAI/smartreact"
 
-[tool.hatch.version]
-path = "src/rxnpipeline/__init__.py"
-
 [tool.hatch.metadata]
 allow-direct-references = true
 
@@ -80,6 +77,7 @@ follow_imports = "skip"
 # pixi (https://pixi.sh): Python, RDKit and tqdm come from conda-forge; pixi installs
 # smartreact from the git pin in [project].dependencies and rxnpipeline in editable mode.
 [tool.pixi.workspace]
+version = "0.3.0"
 channels = ["conda-forge"]
 platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
 

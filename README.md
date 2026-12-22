@@ -560,7 +560,8 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
         .unique()
         .filter(lambda smi, name: Chem.MolFromSmiles(smi).GetNumHeavyAtoms() <= 35,
                 name="heavy_atoms<=35")
-        .write_csv("/data/out/products.csv")  # provenance + MW, TPSA, QED, LogP, HBD, HBA, ...
+        .property()  # compute MW, TPSA, QED, LogP, HBD, HBA, ...
+        .write_csv("/data/out/products.csv")  # provenance + properties
         .write_sdf("/data/out/products.sdf")  # same columns as SD properties
         .write_smi("/data/out/products.smi")
     )
@@ -574,14 +575,15 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `write_csv()` and `write_sdf()` of this and every derived pipeline (`progress` also by `deprotect()`), and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
+| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `property()` and `write_sdf()` of this and every derived pipeline (`progress` also by `deprotect()`), and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
 | `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False`; products RDKit cannot parse (neither enumerator sanitizes its products) are dropped and logged with their reactants, reaction and the reason |
 | `deprotect(deprotections=None, *, progress=None)` | Remove protecting groups from the library and the records (each distinct structure once, with a progress bar); a structure whose deprotected form is not a valid molecule (e.g. SEM-pyrazole, which RDKit's SEM rule turns into `c1cnnc1`) keeps its original SMILES and is counted as failed |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
 | `filter(predicate, name)` | Keep molecules where `predicate(smiles, name)` is true |
 | `pipe(step, name)` | Apply any `step(library) -> {smiles: name}` function |
-| `write_csv(path, *, properties=True, n_cores=None, progress=None)` | One row per product record, with molecular properties (computed once per structure, in parallel with `n_cores > 1`, with a progress bar; cached, so later writes from this pipeline or one derived from it only compute new structures) |
-| `write_sdf(path, *, properties=True, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every CSV column as an SD property; reuses properties cached by an earlier write |
+| `property(*, n_cores=None, progress=None)` | Compute and cache `PROPERTY_COLUMNS` (MW, heavy atoms, rotatable bonds, TPSA, QED, LogP, HBD, HBA) for every current structure; call before `write_csv()` / `write_sdf()` to include property columns in the output |
+| `write_csv(path)` | One row per product record; includes property columns when `property()` has been called, omits them otherwise |
+| `write_sdf(path, *, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every column as an SD property; `n_cores` / `progress` control molblock computation |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 

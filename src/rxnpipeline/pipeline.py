@@ -45,6 +45,7 @@ Example
             .react(amines, reaction_list=["snar_amine"])
             .deprotect()
             .unique()
+            .property()  # populate molecular property columns
             .write_csv("/data/out/products.csv")
             .write_sdf("/data/out/products.sdf")
             .write_smi("/data/out/products.smi")
@@ -585,7 +586,7 @@ class ReactionPipeline:
     n_cores : int, default 1
         Worker processes for every step of this pipeline and of the
         pipelines derived from it: key generation and enumeration in
-        :meth:`react`, and properties in :meth:`write_csv` and
+        :meth:`react`, properties in :meth:`property`, and molblocks in
         :meth:`write_sdf`.  ``0`` or ``-1`` means all CPUs.  Those methods
         accept ``n_cores=`` to override it for one call.  Results do not
         depend on *n_cores*.
@@ -616,7 +617,7 @@ class ReactionPipeline:
 
     Notes
     -----
-    With ``n_cores > 1``, :meth:`react`, :meth:`write_csv` and
+    With ``n_cores > 1``, :meth:`react`, :meth:`property` and
     :meth:`write_sdf` start process pools.  Under the ``spawn``/``forkserver``
     start methods, run them from a notebook or behind an
     ``if __name__ == "__main__":`` guard.
@@ -1292,16 +1293,15 @@ class ReactionPipeline:
     def write_csv(
         self,
         path: str | Path,
-        *,
-        properties: bool = True,
-        n_cores: int | None = None,
-        progress: bool | None = None,
     ) -> ReactionPipeline:
         """Write one row per product record (or per molecule) to a CSV file.
 
-        Columns are :data:`CSV_COLUMNS`.  After a :meth:`react` step there is
-        one row per :class:`ProductRecord`.  Before any reaction there is one
-        row per library molecule, with the SMILES in ``product`` and the
+        When :meth:`property` has been called (the property cache is
+        non-empty), columns are :data:`CSV_COLUMNS` (base columns plus
+        :data:`PROPERTY_COLUMNS`).  Otherwise the property columns are
+        omitted.  After a :meth:`react` step there is one row per
+        :class:`ProductRecord`.  Before any reaction there is one row per
+        library molecule, with the SMILES in ``product`` and the
         reactant/reaction columns empty.  :meth:`write_sdf` writes the same
         records and values as an SDF file.
 
@@ -1310,20 +1310,6 @@ class ReactionPipeline:
         path : str or Path
             Output file.  Prefer an absolute path; parent folders are created
             and an existing file is overwritten.
-        properties : bool
-            Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
-            structure, once per structure.  Values are cached and shared
-            with every pipeline derived from the same start, so a later
-            :meth:`write_csv` or :meth:`write_sdf` (also after
-            :meth:`filter`, :meth:`unique` or another step) only computes
-            structures not seen before.  If False those columns are left
-            empty.
-        n_cores : int, optional
-            Worker processes for the properties.  Default: the pipeline's
-            :attr:`n_cores`.  The file is identical for every *n_cores*.
-        progress : bool, optional
-            Show a progress bar for the properties.  Default: the
-            pipeline's :attr:`progress`.
 
         Returns
         -------
@@ -1331,15 +1317,16 @@ class ReactionPipeline:
             ``self``, unchanged.
         """
         out = _prepare_output(path)
+        has_properties = bool(self._properties)
+        columns = CSV_COLUMNS if has_properties else CSV_COLUMNS[:_FIRST_PROPERTY]
         n_rows = n_prop_failed = 0
-        rows = self._output_rows(properties, n_cores, progress, "write_csv properties")
         with out.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
-            writer.writerow(CSV_COLUMNS)
-            for _record, values in rows:
+            writer.writerow(columns)
+            for _record, values in self._output_rows():
                 writer.writerow(values)
                 n_rows += 1
-                n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
+                n_prop_failed += has_properties and values[_FIRST_PROPERTY] == ""
         if n_prop_failed:
             logger.warning("write_csv: properties missing for %d of %d rows", n_prop_failed, n_rows)
         logger.info("write_csv: %d rows -> %s", n_rows, out)
@@ -1349,7 +1336,6 @@ class ReactionPipeline:
         self,
         path: str | Path,
         *,
-        properties: bool = True,
         n_cores: int | None = None,
         progress: bool | None = None,
     ) -> ReactionPipeline:
@@ -1358,29 +1344,29 @@ class ReactionPipeline:
         The records are the same as the rows of :meth:`write_csv`.  Each
         molecule is the final (deprotected) structure with 2D coordinates
         (the layout ``Chem.SDWriter`` gives), its title line is the compound
-        name, and it carries every column of :data:`CSV_COLUMNS` as an SD
-        property, in that order and with the same values as the CSV file
-        (empty columns are written as empty properties).  The file is
-        byte-identical to writing the records with ``Chem.SDWriter``.
+        name, and it carries every column as an SD property, in that order
+        and with the same values as the CSV file (empty columns are written
+        as empty properties).  The file is byte-identical to writing the
+        records with ``Chem.SDWriter``.
+
+        When :meth:`property` has been called (the property cache is
+        non-empty), :data:`PROPERTY_COLUMNS` are included as SD properties.
+        Otherwise they are omitted.
 
         The molblock of each final structure is computed once (in a process
-        pool when ``n_cores > 1``) and cached like the properties, for this
-        pipeline and every pipeline derived from the same start, so writing
-        again, also after :meth:`filter`, :meth:`unique` or another step,
-        only computes structures not seen before.  The cache holds about
-        1-3 kB per structure.
+        pool when ``n_cores > 1``) and cached for this pipeline and every
+        pipeline derived from the same start, so writing again, also after
+        :meth:`filter`, :meth:`unique` or another step, only computes
+        structures not seen before.  The cache holds about 1-3 kB per
+        structure.
 
         Parameters
         ----------
         path : str or Path
             Output file.  Prefer an absolute path; parent folders are created
             and an existing file is overwritten.
-        properties : bool
-            Compute :data:`PROPERTY_COLUMNS` on the final (deprotected)
-            structure, reusing values cached by an earlier :meth:`write_csv`
-            or :meth:`write_sdf`.  If False those properties are left empty.
         n_cores, progress : optional
-            Worker processes and progress bars for the properties and
+            Worker processes and progress bars for the molblock computation and
             molblocks; defaults as in :meth:`write_csv`.
 
         Returns
@@ -1395,6 +1381,8 @@ class ReactionPipeline:
         have the same records; such records are counted in a warning.
         """
         out = _prepare_output(path)
+        has_properties = bool(self._properties)
+        columns = CSV_COLUMNS if has_properties else CSV_COLUMNS[:_FIRST_PROPERTY]
         n_rows = n_prop_failed = n_bad_mol = 0
         structures = (
             list(dict.fromkeys(r.final for r in self._records))
@@ -1421,11 +1409,10 @@ class ReactionPipeline:
             )
         else:
             logger.info("%s: all %d structures cached", desc, len(structures))
-        rows = self._output_rows(properties, n_cores, progress, "write_sdf properties")
         # The text Chem.SDWriter writes: title line, molblock, then every column as
         # ">  <column>  (record number) " with its value, and "$$$$".
         with out.open("w", encoding="utf-8", newline="\n") as fh:
-            for r, values in rows:
+            for r, values in self._output_rows():
                 n_rows += 1
                 block = blocks[r.final]
                 if block is None:
@@ -1434,10 +1421,10 @@ class ReactionPipeline:
                 fh.write(f"{r.name}\n{block}")
                 fh.writelines(
                     f">  <{column}>  ({n_rows}) \n{value}\n\n"
-                    for column, value in zip(CSV_COLUMNS, values, strict=True)
+                    for column, value in zip(columns, values, strict=True)
                 )
                 fh.write("$$$$\n")
-                n_prop_failed += properties and values[_FIRST_PROPERTY] == ""
+                n_prop_failed += has_properties and values[_FIRST_PROPERTY] == ""
         if n_bad_mol:
             logger.warning(
                 "write_sdf: %d of %d records have an unparseable structure "
@@ -1452,58 +1439,34 @@ class ReactionPipeline:
         logger.info("write_sdf: %d records -> %s", n_rows, out)
         return self
 
-    def _output_rows(
-        self, properties: bool, n_cores: int | None, progress: bool | None, desc: str
-    ) -> Iterator[tuple[ProductRecord, PropertyValues]]:
-        """Yield ``(record, values)`` with *values* in :data:`CSV_COLUMNS` order.
+    def _output_rows(self) -> Iterator[tuple[ProductRecord, PropertyValues]]:
+        """Yield ``(record, values)`` for each row.
 
         After a :meth:`react` step there is one row per :class:`ProductRecord`;
-        before any reaction, one row per library molecule.  Properties are
-        computed first, once per final structure not in the property cache
-        (in a process pool when ``n_cores > 1``), and added to the cache.
+        before any reaction, one row per library molecule.  When the property
+        cache is non-empty (populated by :meth:`property`), the values list
+        contains the base columns followed by :data:`PROPERTY_COLUMNS`;
+        otherwise only the base columns are included.
         """
         rows: tuple[ProductRecord, ...] | list[ProductRecord] = self._records or [
             ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
         ]
+        has_properties = bool(self._properties)
         blank: PropertyValues = [""] * len(PROPERTY_COLUMNS)
-        props_by: _PropertyCache = {}
-        if properties:
-            props_by = self._properties
-            structures = list(dict.fromkeys(r.final for r in rows))
-            missing = [s for s in structures if s not in props_by]
-            if missing:
-                logger.info(
-                    "%s: computing %d structures (%d cached)",
-                    desc,
-                    len(missing),
-                    len(structures) - len(missing),
-                )
-                props_by.update(
-                    _properties_of(
-                        missing,
-                        n_cores=self._n_cores if n_cores is None else n_cores,
-                        progress=self._progress if progress is None else progress,
-                        desc=desc,
-                    )
-                )
-            else:
-                logger.info("%s: all %d structures cached", desc, len(structures))
         for r in rows:
-            props = props_by.get(r.final, blank)
-            yield (
-                r,
-                [
-                    r.name,
-                    r.reactant_a,
-                    r.reactant_a_name,
-                    r.reactant_b,
-                    r.reactant_b_name,
-                    r.reaction_name,
-                    r.product,
-                    r.deprotected,
-                    *props,
-                ],
-            )
+            base: PropertyValues = [
+                r.name,
+                r.reactant_a,
+                r.reactant_a_name,
+                r.reactant_b,
+                r.reactant_b_name,
+                r.reaction_name,
+                r.product,
+                r.deprotected,
+            ]
+            if has_properties:
+                base.extend(self._properties.get(r.final, blank))
+            yield (r, base)
 
     def write_smi(
         self, path: str | Path, *, delimiter: str = " ", header: bool = False
@@ -1567,6 +1530,57 @@ class ReactionPipeline:
     def history(self) -> list[str]:
         """Labels of the steps applied so far, in order."""
         return list(self._history)
+
+    def property(
+        self,
+        *,
+        n_cores: int | None = None,
+        progress: bool | None = None,
+    ) -> ReactionPipeline:
+        """Compute and cache :data:`PROPERTY_COLUMNS` for every current structure.
+
+        Values are stored in a cache shared with every pipeline derived from
+        the same start, so a later :meth:`write_csv` or :meth:`write_sdf`
+        will include the property columns automatically.  Call this method
+        before those write methods to include molecular properties in the
+        output; without it, those methods omit the property columns.
+
+        Parameters
+        ----------
+        n_cores : int, optional
+            Worker processes for the computation.  Default: the pipeline's
+            :attr:`n_cores`.
+        progress : bool, optional
+            Show a progress bar.  Default: the pipeline's :attr:`progress`.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged (properties are cached in place).
+        """
+        rows = self._records or [
+            ProductRecord(name, "", "", "", "", "", smi)
+            for smi, name in self._library.items()
+        ]
+        structures = list(dict.fromkeys(r.final for r in rows))
+        missing = [s for s in structures if s not in self._properties]
+        if missing:
+            logger.info(
+                "property: computing %d structures (%d cached)",
+                len(missing),
+                len(structures) - len(missing),
+            )
+            self._properties.update(
+                _properties_of(
+                    missing,
+                    n_cores=self._n_cores if n_cores is None else n_cores,
+                    progress=self._progress if progress is None else progress,
+                    desc="property",
+                )
+            )
+        else:
+            logger.info("property: all %d structures cached", len(structures))
+        return self
 
     def __len__(self) -> int:
         return len(self._library)
