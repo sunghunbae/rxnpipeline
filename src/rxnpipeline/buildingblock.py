@@ -324,6 +324,8 @@ class BBLibrary(Mapping[str, str]):
         self._labels: dict[str, str] = {}
         # all-rule functional-group keys of some or all molecules (compute_keys)
         self._keys: dict[str, Keys] = {}
+        # Cached RDKit Mol objects: {smiles: Mol}
+        self._mols: dict[str, Chem.Mol] = {}
         self._n_cores = n_cores
         self._progress = progress
 
@@ -335,11 +337,13 @@ class BBLibrary(Mapping[str, str]):
         n_cores: int = 1,
         progress: bool = True,
         keys: dict[str, Keys] | None = None,
+        mols: dict[str, Chem.Mol] | None = None,
     ) -> BBLibrary:
         obj = cls(n_cores=n_cores, progress=progress)
         obj._library = library
         obj._labels = labels
         obj._keys = keys or {}
+        obj._mols = mols or {}
         return obj
 
     def _derive(
@@ -351,11 +355,19 @@ class BBLibrary(Mapping[str, str]):
         """A new library with *library* and *labels* and this library's settings.
 
         Without *keys*, the stored keys of the SMILES still in *library* are
-        kept (keys depend on the structure only).
+        kept (keys depend on the structure only).  Cached Mol objects for
+        SMILES still in the library are carried forward; new SMILES are parsed.
         """
         if keys is None:
             keys = {s: self._keys[s] for s in library if s in self._keys} if self._keys else {}
-        return type(self)._from_parts(library, labels, self._n_cores, self._progress, keys)
+        mols = {s: self._mols[s] for s in library if s in self._mols} if self._mols else {}
+        # Build Mol objects for any SMILES not in the existing cache.
+        for s in library:
+            if s not in mols:
+                mol = Chem.MolFromSmiles(s)
+                if mol is not None:
+                    mols[s] = mol
+        return type(self)._from_parts(library, labels, self._n_cores, self._progress, keys, mols)
 
     @property
     def n_cores(self) -> int:
@@ -539,7 +551,13 @@ class BBLibrary(Mapping[str, str]):
         All molecules get *label*.
         """
         lab = _check_label(label)
-        return cls._from_parts(dict(library), dict.fromkeys(library, lab), n_cores, progress)
+        lib_dict = dict(library)
+        mol_cache: dict[str, Chem.Mol] = {}
+        for smi in lib_dict:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is not None:
+                mol_cache[smi] = mol
+        return cls._from_parts(lib_dict, dict.fromkeys(library, lab), n_cores, progress, mols=mol_cache)
 
     @classmethod
     def combine(cls, *libraries: Mapping[str, str]) -> BBLibrary:
@@ -588,11 +606,23 @@ class BBLibrary(Mapping[str, str]):
             len(library),
             n_dup,
         )
+        # Merge cached Mol objects from all libraries.
+        all_mols: dict[str, Chem.Mol] = {}
+        for lib in libraries:
+            if isinstance(lib, BBLibrary):
+                for smi, mol in lib._mols.items():
+                    all_mols.setdefault(smi, mol)
+        mol_cache = {s: all_mols[s] for s in library if s in all_mols}
+        for s in library:
+            if s not in mol_cache:
+                mol = Chem.MolFromSmiles(s)
+                if mol is not None:
+                    mol_cache[s] = mol
         first = next((lib for lib in libraries if isinstance(lib, BBLibrary)), None)
         keys = {s: k for s, k in keys.items() if s in library}
         if first is None:
-            return cls._from_parts(library, labels, keys=keys)
-        return cls._from_parts(library, labels, first._n_cores, first._progress, keys)
+            return cls._from_parts(library, labels, keys=keys, mols=mol_cache)
+        return cls._from_parts(library, labels, first._n_cores, first._progress, keys, mol_cache)
 
     def __add__(self, other: object) -> BBLibrary:
         if not isinstance(other, Mapping):
@@ -692,6 +722,30 @@ class BBLibrary(Mapping[str, str]):
     def get_library(self) -> dict[str, str]:
         """Return a copy of the ``{smiles: name}`` dictionary."""
         return dict(self._library)
+
+    def get_mols(self) -> dict[str, Chem.Mol]:
+        """Return a copy of the cached ``{smiles: Mol}`` dictionary."""
+        return dict(self._mols)
+
+    def write_polars(self) -> "polars.DataFrame":
+        """Return a Polars :class:`~polars.DataFrame` of the library.
+
+        Columns: ``smiles``, ``name``, ``label``.
+        Requires ``polars`` (``pip install polars``).
+
+        Returns
+        -------
+        polars.DataFrame
+        """
+        import polars as pl
+
+        return pl.DataFrame(
+            {
+                "smiles": list(self._library.keys()),
+                "name": list(self._library.values()),
+                "label": list(self._labels.values()),
+            }
+        )
 
     @property
     def has_keys(self) -> bool:
@@ -926,7 +980,12 @@ class BBLibrary(Mapping[str, str]):
             new_labels: dict[str, str] = {}
             _merge_entries(new_library, new_labels, entries, str(p), "mol")
             kept = {s: k for s, k in keys.items() if s in new_library}
-            return cls._from_parts(new_library, new_labels, n_cores, progress, kept)
+            mol_cache: dict[str, Chem.Mol] = {}
+            for smi in new_library:
+                mol = Chem.MolFromSmiles(smi)
+                if mol is not None:
+                    mol_cache[smi] = mol
+            return cls._from_parts(new_library, new_labels, n_cores, progress, kept, mol_cache)
         saved_rdkit = meta.get("rdkit")
         if saved_rdkit and saved_rdkit != rdkit.__version__:
             logger.warning(
@@ -943,7 +1002,12 @@ class BBLibrary(Mapping[str, str]):
                 raise ValueError(f"{p}, line {ln}: duplicate SMILES {smi!r}")
             library[smi] = name
             labels[smi] = lab
-        obj = cls._from_parts(library, labels, n_cores, progress, keys)
+        mol_cache_load: dict[str, Chem.Mol] = {}
+        for smi in library:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is not None:
+                mol_cache_load[smi] = mol
+        obj = cls._from_parts(library, labels, n_cores, progress, keys, mol_cache_load)
         logger.info(
             "Loaded %d molecules (labels %s, keys for %d) from %s",
             len(library),

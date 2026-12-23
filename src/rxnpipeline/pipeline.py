@@ -67,8 +67,9 @@ step runs; custom reactions are :class:`Reaction` objects in the same list::
     p.react(halides, reaction_list=["all", n_alk])              # all bundled + custom
     p.react(halides, reaction_list={"n_alkylation": n_alk.smarts})  # dict = custom only
 
-The module does not configure logging; call :func:`logging.basicConfig` in your
-script or notebook to see the progress messages (logger ``rxnpipeline.pipeline``).
+Call :func:`rxnpipeline.setup_logging` in your script or notebook to see the
+progress messages with timestamps and function names, or configure the
+``rxnpipeline`` logger yourself (logger ``rxnpipeline.pipeline``).
 """
 
 from __future__ import annotations
@@ -77,6 +78,7 @@ import contextlib
 import csv
 import itertools
 import logging
+import random
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -190,9 +192,10 @@ def compute_properties(smiles: str) -> list[float | int | str]:
     return values
 
 
-def _properties(smiles: str) -> tuple[PropertyValues, str | None]:
+def _properties(smiles: str, mol: Chem.Mol | None = None) -> tuple[PropertyValues, str | None]:
     """Properties of *smiles* and a warning message if they could not be computed."""
-    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return [""] * len(PROPERTY_COLUMNS), (
             f"Property calculation skipped (unparseable SMILES): {smiles}"
@@ -217,14 +220,15 @@ def _properties_chunk(smiles: list[str]) -> list[tuple[PropertyValues, str | Non
     return [_properties(s) for s in smiles]
 
 
-def _molblock(smiles: str) -> tuple[str | None, str | None]:
+def _molblock(smiles: str, mol: Chem.Mol | None = None) -> tuple[str | None, str | None]:
     """V2000 block of *smiles* without its title line, and a warning message if it failed.
 
     The molecule has no conformer, so ``MolToMolBlock`` computes the same 2D
     layout that ``Chem.SDWriter`` would.  An unparseable SMILES gives
     ``(None, None)``: :meth:`ReactionPipeline.write_sdf` counts those itself.
     """
-    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None, None
     try:
@@ -243,48 +247,82 @@ def _molblocks_chunk(smiles: list[str]) -> list[tuple[str | None, str | None]]:
 
 
 def _properties_of(
-    smiles: list[str], *, n_cores: int, progress: bool, desc: str
-) -> dict[str, PropertyValues]:
-    """``{smiles: properties}`` for unique *smiles*, in a process pool when ``n_cores > 1``.
-
-    Warnings for structures whose properties fail are logged here, in the
-    calling process.
-    """
-    return _per_structure(_properties_chunk, smiles, n_cores=n_cores, progress=progress, desc=desc)
-
-
-def _molblocks_of(
-    smiles: list[str], *, n_cores: int, progress: bool, desc: str
-) -> dict[str, str | None]:
-    """``{smiles: molblock}`` (see :func:`_molblock`), in a process pool when ``n_cores > 1``."""
-    return _per_structure(_molblocks_chunk, smiles, n_cores=n_cores, progress=progress, desc=desc)
-
-
-def _per_structure(
-    chunk_fn: Callable[[list[str]], list[tuple[R, str | None]]],
     smiles: list[str],
     *,
     n_cores: int,
     progress: bool,
     desc: str,
+    mols: dict[str, Chem.Mol] | None = None,
+) -> dict[str, PropertyValues]:
+    """``{smiles: properties}`` for unique *smiles*, in a process pool when ``n_cores > 1``.
+
+    Warnings for structures whose properties fail are logged here, in the
+    calling process.  When *mols* is given and running serially, cached Mol
+    objects are passed to :func:`_properties` to avoid re-parsing SMILES.
+    """
+    return _per_structure(
+        _properties_chunk, _properties, smiles,
+        n_cores=n_cores, progress=progress, desc=desc, mols=mols,
+    )
+
+
+def _molblocks_of(
+    smiles: list[str],
+    *,
+    n_cores: int,
+    progress: bool,
+    desc: str,
+    mols: dict[str, Chem.Mol] | None = None,
+) -> dict[str, str | None]:
+    """``{smiles: molblock}`` (see :func:`_molblock`), in a process pool when ``n_cores > 1``."""
+    return _per_structure(
+        _molblocks_chunk, _molblock, smiles,
+        n_cores=n_cores, progress=progress, desc=desc, mols=mols,
+    )
+
+
+def _per_structure(
+    chunk_fn: Callable[[list[str]], list[tuple[R, str | None]]],
+    item_fn: Callable[[str, Chem.Mol | None], tuple[R, str | None]],
+    smiles: list[str],
+    *,
+    n_cores: int,
+    progress: bool,
+    desc: str,
+    mols: dict[str, Chem.Mol] | None = None,
 ) -> dict[str, R]:
     """``{smiles: value}`` from *chunk_fn*, run on chunks of *smiles* in order.
 
     Workers receive only SMILES.  Each result is ``(value, warning or None)``;
-    warnings are logged here, in the calling process.
+    warnings are logged here, in the calling process.  When *mols* is given
+    and running serially, *item_fn* is called with the cached Mol object to
+    skip the ``Chem.MolFromSmiles`` call.
     """
     n_workers = _resolve_n_cores(n_cores)
     size = _task_size(len(smiles), n_workers, max_size=2000)
     tasks = [smiles[i : i + size] for i in range(0, len(smiles), size)]
     out: dict[str, R] = {}
     start = time.perf_counter()
+    use_mols = bool(mols) and n_workers <= 1
     with tqdm(total=len(smiles), desc=desc, unit="mol", disable=not progress) as bar:
-        for chunk, results in zip(tasks, _map_in_order(chunk_fn, tasks, n_workers), strict=True):
-            for smi, (values, problem) in zip(chunk, results, strict=True):
-                if problem:
-                    logger.warning("%s", problem)
-                out[smi] = values
-            bar.update(len(chunk))
+        if use_mols:
+            assert mols is not None  # for type checker
+            for chunk in tasks:
+                for smi in chunk:
+                    values, problem = item_fn(smi, mols.get(smi))
+                    if problem:
+                        logger.warning("%s", problem)
+                    out[smi] = values
+                bar.update(len(chunk))
+        else:
+            for chunk, results in zip(
+                tasks, _map_in_order(chunk_fn, tasks, n_workers), strict=True
+            ):
+                for smi, (values, problem) in zip(chunk, results, strict=True):
+                    if problem:
+                        logger.warning("%s", problem)
+                    out[smi] = values
+                bar.update(len(chunk))
     logger.info(
         "%s: %d structures in %.1f s (n_cores=%d)",
         desc,
@@ -452,6 +490,11 @@ def _stored_keys(library: Mapping[str, str]) -> dict[str, Keys]:
     return library._keys if isinstance(library, BBLibrary) else {}
 
 
+def _stored_mols(library: Mapping[str, str]) -> dict[str, Chem.Mol]:
+    """Mol objects cached on a :class:`BBLibrary`, else empty."""
+    return library._mols if isinstance(library, BBLibrary) else {}
+
+
 def _enumeration_error(
     label: str,
     chunk: list[tuple[str, str]],
@@ -594,6 +637,15 @@ class ReactionPipeline:
         Show progress bars (``tqdm``) in those steps and in
         :meth:`deprotect` (which runs in this process); each accepts
         ``progress=`` to override it.
+    limit : int or None, default None
+        Maximum number of partner building blocks to enumerate in
+        :meth:`react`.  ``None`` means no limit.  Useful for small-scale
+        testing of the pipeline.
+    shuffle : bool, default False
+        Shuffle the partner library before each :meth:`react` step so that
+        the ``limit`` selects a random subset.
+    random_seed : int, default 2026
+        Seed for the shuffle.
 
     Examples
     --------
@@ -624,17 +676,26 @@ class ReactionPipeline:
     """
 
     def __init__(
-        self, library: Mapping[str, str], *, n_cores: int = 1, progress: bool = True
+        self,
+        library: Mapping[str, str],
+        *,
+        n_cores: int = 1,
+        progress: bool = True,
+        limit: int | None = None,
+        shuffle: bool = False,
+        random_seed: int = 2026,
     ) -> None:
         if not isinstance(library, Mapping):
             raise TypeError(f"library must be a Mapping[str, str], got {type(library).__name__}")
         stored = _stored_keys(library)
+        stored_mol = _stored_mols(library)
         checked = all_categories() if stored else frozenset()
         canonical: dict[str, str] = {}
         keys: _KeyCache = {}
+        mol_cache: dict[str, Chem.Mol] = {}
         n_failed = n_dup = 0
         for smi, name in library.items():
-            mol = Chem.MolFromSmiles(smi)
+            mol = stored_mol.get(smi) or Chem.MolFromSmiles(smi)
             if mol is None:
                 n_failed += 1
                 logger.warning("Dropped unparseable input '%s': %s", name, smi)
@@ -644,6 +705,7 @@ class ReactionPipeline:
                 n_dup += 1
                 continue
             canonical[can] = str(name)
+            mol_cache[can] = mol
             if smi in stored:  # keys depend on the structure only
                 keys[can] = (stored[smi], checked)
         if n_failed or n_dup:
@@ -659,8 +721,12 @@ class ReactionPipeline:
         self._properties: _PropertyCache = {}
         # The same for the SDF molblocks (about 1-3 kB per structure).
         self._molblocks: _MolblockCache = {}
+        self._mols: dict[str, Chem.Mol] = mol_cache
         self._n_cores = n_cores
         self._progress = progress
+        self._limit = limit
+        self._shuffle = shuffle
+        self._random_seed = random_seed
 
     @property
     def n_cores(self) -> int:
@@ -697,8 +763,12 @@ class ReactionPipeline:
         new._keys = self._keys if keys is None else keys
         new._properties = self._properties  # shared: values depend on the structure only
         new._molblocks = self._molblocks  # shared for the same reason
+        new._mols = self._mols  # shared: Mol depends on the structure only
         new._n_cores = self._n_cores
         new._progress = self._progress
+        new._limit = self._limit
+        new._shuffle = self._shuffle
+        new._random_seed = self._random_seed
         logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
         return new
 
@@ -857,6 +927,9 @@ class ReactionPipeline:
         custom_reactions: Mapping[str, str] | None = None,
         deprotect: bool = False,
         deprotections: Iterable[object] | None = None,
+        limit: int | None = None,
+        shuffle: bool | None = None,
+        random_seed: int | None = None,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
 
@@ -935,6 +1008,16 @@ class ReactionPipeline:
             the building blocks are deprotected before the reaction, opt-in
             rules cannot undo bonds that the reaction forms.  Raises
             ``ValueError`` when given without ``deprotect=True``.
+        limit : int or None, optional
+            Maximum building blocks from *partner* to enumerate.  ``None``
+            means use the pipeline's default (:attr:`_limit`).  Useful for
+            small-scale testing.
+        shuffle : bool or None, optional
+            Shuffle *partner* before limiting.  ``None`` means use the
+            pipeline's :attr:`_shuffle`.
+        random_seed : int or None, optional
+            Seed for the shuffle.  ``None`` means use the pipeline's
+            :attr:`_random_seed`.
 
         Notes
         -----
@@ -988,6 +1071,25 @@ class ReactionPipeline:
         progress = self._progress if progress is None else progress
         library_a = self._library
         library_b = dict(partner)
+
+        # -- small-scale testing: shuffle & limit --------------------
+        effective_shuffle = self._shuffle if shuffle is None else shuffle
+        effective_seed = self._random_seed if random_seed is None else random_seed
+        effective_limit = self._limit if limit is None else limit
+        if effective_shuffle:
+            rng = random.Random(effective_seed)
+            items_b = list(library_b.items())
+            rng.shuffle(items_b)
+            library_b = dict(items_b)
+        if effective_limit is not None:
+            library_b = dict(list(library_b.items())[:effective_limit])
+            logger.info(
+                "%s: partner library limited to %d of %d building blocks%s",
+                label,
+                len(library_b),
+                len(partner),
+                " (shuffled)" if effective_shuffle else "",
+            )
 
         # -- pre-deprotect & cap -------------------------------------------
         # capped -> original; the original is the first BB that gave the capped
@@ -1405,6 +1507,7 @@ class ReactionPipeline:
                     n_cores=self._n_cores if n_cores is None else n_cores,
                     progress=self._progress if progress is None else progress,
                     desc=desc,
+                    mols=self._mols,
                 )
             )
         else:
@@ -1576,11 +1679,34 @@ class ReactionPipeline:
                     n_cores=self._n_cores if n_cores is None else n_cores,
                     progress=self._progress if progress is None else progress,
                     desc="property",
+                    mols=self._mols,
                 )
             )
         else:
             logger.info("property: all %d structures cached", len(structures))
         return self
+
+    def get_mols(self) -> dict[str, Chem.Mol]:
+        """Return a copy of the cached ``{smiles: Mol}`` dictionary."""
+        return dict(self._mols)
+
+    def write_polars(self) -> "polars.DataFrame":
+        """Return a Polars :class:`~polars.DataFrame` of the product records.
+
+        Columns match :meth:`write_csv`: :data:`CSV_COLUMNS` when
+        :meth:`property` has been called, the base columns otherwise.
+        Requires ``polars`` (``pip install polars``).
+
+        Returns
+        -------
+        polars.DataFrame
+        """
+        import polars as pl
+
+        has_properties = bool(self._properties)
+        columns = list(CSV_COLUMNS if has_properties else CSV_COLUMNS[:_FIRST_PROPERTY])
+        rows = [values for _record, values in self._output_rows()]
+        return pl.DataFrame(rows, schema=columns, orient="row")
 
     def __len__(self) -> int:
         return len(self._library)

@@ -17,7 +17,15 @@ public API, without changing it, to add:
   saves building blocks from one or more SDF or SMILES files.
 * **Multi-step pipelines**: `ReactionPipeline` chains reaction, deprotection
   and filter steps on building-block libraries, keeps the provenance of every
-  product, and writes CSV, SDF or SMILES files.
+  product, and writes CSV, SDF, SMILES or Polars DataFrame output.
+* **Logging**: `setup_logging()` configures the `rxnpipeline` logger with
+  timestamps and function names.
+* **Mol caching**: both `BBLibrary` and `ReactionPipeline` cache
+  `Chem.Mol` objects for every molecule, speeding up property computation and
+  SDF molblock generation.
+* **Small-scale testing**: `ReactionPipeline(limit=N, shuffle=True)` randomly
+  samples *N* building blocks from each partner library so you can test a
+  pipeline on a subset before running the full enumeration.
 
 This repository holds only rxnpipeline. smartreact is not included or
 modified; it is installed as a dependency from upstream commit `a87275a`
@@ -27,6 +35,7 @@ modified; it is installed as a dependency from upstream commit `a87275a`
 
 ```bash
 pip install "rxnpipeline @ git+https://github.com/sunghunbae/rxnpipeline"
+pip install "rxnpipeline[polars] @ git+https://github.com/sunghunbae/rxnpipeline"  # with Polars support
 ```
 
 This also installs smartreact from upstream commit
@@ -108,6 +117,26 @@ Thierry Kogej) and calls only its public API:
   the tests.
 * **Licence and citation.** Both packages are Apache-2.0; see
   [License](#license) and [Citation](#citation).
+
+### Logging
+
+`setup_logging()` configures the `rxnpipeline` logger with timestamps and
+function names. Call it once at the top of a script or notebook:
+
+```python
+import rxnpipeline
+rxnpipeline.setup_logging()           # INFO level, prints to stderr
+rxnpipeline.setup_logging(logging.DEBUG)  # more detail
+```
+
+Log messages then look like:
+
+```text
+2026-12-23 10:30:00 [INFO] rxnpipeline.pipeline.react: react(amide_coupling; deprotect): 3 x 5 = 15 pairs ...
+```
+
+Without `setup_logging()`, configure the `rxnpipeline` logger yourself, e.g.
+with `logging.basicConfig(level=logging.INFO)`.
 
 ### Reaction catalogue
 
@@ -368,6 +397,8 @@ missing parent folders and logs a warning for a relative output path.
 | `labels`, `label_counts()` | Distinct labels; `{label: count}` |
 | `compute_keys(*, n_cores=None, progress=None)` | A new library with smartreact's functional-group keys of every molecule (only missing keys are computed) |
 | `has_keys`, `get_keys()` | Whether every molecule has stored keys; `{smiles: [keys]}` of those that do |
+| `get_mols()` | A copy of the cached `{smiles: Chem.Mol}` dictionary |
+| `write_polars()` | A Polars DataFrame with `smiles`, `name`, `label` columns (requires `polars`) |
 | `repr(lib)` | `BBLibrary(n=3054, labels=['amines_A', 'amines_B'])` |
 
 ### Deprotection
@@ -541,12 +572,11 @@ the first reactants of the next.
 A full pipeline:
 
 ```python
-import logging
-
 from rdkit import Chem
+import rxnpipeline
 from rxnpipeline import BBLibrary, ReactionPipeline
 
-logging.basicConfig(level=logging.INFO)  # optional: one summary line per step
+rxnpipeline.setup_logging()  # optional: one summary line per step, with timestamps
 
 if __name__ == "__main__":  # required in scripts when n_cores > 1
     acids = BBLibrary().append_sdf("/data/bb/acids.sdf", name_property="ID").label("acids").clean()
@@ -575,7 +605,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `ReactionPipeline(library, *, n_cores=1, progress=True)` | Start a pipeline; `n_cores` and `progress` are used by `react()`, `property()` and `write_sdf()` of this and every derived pipeline (`progress` also by `deprotect()`), and each of those methods accepts `n_cores=` / `progress=` to override them for one call |
+| `ReactionPipeline(library, *, n_cores=1, progress=True, limit=None, shuffle=False, random_seed=2026)` | Start a pipeline; `n_cores` and `progress` are used by every derived pipeline; `limit` caps the number of partner BBs per `react()` step, `shuffle` randomises their order first (using `random_seed`), so you can test a pipeline on a subset before running the full enumeration; each of these can be overridden per `react()` call |
 | `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False`; products RDKit cannot parse (neither enumerator sanitizes its products) are dropped and logged with their reactants, reaction and the reason |
 | `deprotect(deprotections=None, *, progress=None)` | Remove protecting groups from the library and the records (each distinct structure once, with a progress bar); a structure whose deprotected form is not a valid molecule (e.g. SEM-pyrazole, which RDKit's SEM rule turns into `c1cnnc1`) keeps its original SMILES and is counted as failed |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
@@ -585,6 +615,8 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 | `write_csv(path)` | One row per product record; includes property columns when `property()` has been called, omits them otherwise |
 | `write_sdf(path, *, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every column as an SD property; `n_cores` / `progress` control molblock computation |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
+| `get_mols()` | A copy of the cached `{smiles: Chem.Mol}` dictionary |
+| `write_polars()` | A Polars DataFrame matching `write_csv()` columns (requires `polars`) |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
 
 The output methods return the same pipeline, so they can sit anywhere in the
@@ -602,6 +634,66 @@ Results do not depend on these choices or on `n_cores`. In a two-step test
 these changes cut the run from 61 s to 36 s with byte-identical output. See the
 [reaction_pipeline](notebooks/reaction_pipeline.ipynb) notebook for a
 runnable walkthrough.
+
+#### Small-scale testing: `limit`, `shuffle` and `random_seed`
+
+Before running a pipeline on a large vendor library, test it on a small,
+reproducible subset.  Pass `limit`, `shuffle` and `random_seed` to the
+constructor to apply them to every `react()` step, or override them per step:
+
+```python
+from rxnpipeline import BBLibrary, ReactionPipeline
+
+acids  = BBLibrary.load("/data/bb/acids_clean.smi.gz")
+amines = BBLibrary.load("/data/bb/amines_clean.smi.gz")  # 5000 amines
+
+# --- Quick test: 50 randomly chosen amines per step ---
+test = (
+    ReactionPipeline(acids, n_cores=4, limit=50, shuffle=True, random_seed=42)
+    .react(amines, reaction_list=["amide_coupling"], deprotect=True)
+    .unique()
+    .react(amines, reaction_list=["snar_amine"], deprotect=True)
+    .unique()
+    .property()
+    .write_csv("/data/out/test_50.csv")
+)
+# INFO react(amide_coupling; deprotect): partner library limited to 50 of 5000 building blocks (shuffled)
+# INFO react(snar_amine; deprotect):     partner library limited to 50 of 5000 building blocks (shuffled)
+
+# --- Override per step: different limit for step 2, no shuffle ---
+result = (
+    ReactionPipeline(acids, n_cores=4, limit=50, shuffle=True, random_seed=42)
+    .react(amines, reaction_list=["amide_coupling"], deprotect=True)
+    .unique()
+    .react(amines, reaction_list=["snar_amine"], deprotect=True,
+           limit=100, shuffle=False)  # first 100 amines, in order
+    .unique()
+    .property()
+    .write_csv("/data/out/test_mixed.csv")
+)
+
+# --- Full run: drop limit/shuffle for production ---
+full = (
+    ReactionPipeline(acids, n_cores=4)   # no limit, no shuffle
+    .react(amines, reaction_list=["amide_coupling"], deprotect=True)
+    .unique()
+    .react(amines, reaction_list=["snar_amine"], deprotect=True)
+    .unique()
+    .property()
+    .write_csv("/data/out/products.csv")
+)
+```
+
+| Parameter | Constructor default | `react()` default | Meaning |
+| --- | --- | --- | --- |
+| `limit` | `None` (no limit) | `None` (use class setting) | Max partner BBs per step |
+| `shuffle` | `False` | `None` (use class setting) | Randomise partner order before limiting |
+| `random_seed` | `2026` | `None` (use class setting) | Seed for the shuffle |
+
+The same `random_seed` always selects the same subset, so results are
+reproducible.  Shuffle and limit apply only to the **partner** library
+(the second argument of `react()`); the pipeline's own library is never
+truncated.
 
 ### Parallel runs and the spawn start method
 

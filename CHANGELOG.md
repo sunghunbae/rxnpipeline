@@ -2,6 +2,20 @@
 
 This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- `setup_logging(level=logging.INFO)` convenience function that configures the `rxnpipeline` logger with a formatter including timestamps (`%(asctime)s`) and function names (`%(funcName)s`), so log messages show when and where they were emitted without requiring users to configure `logging.basicConfig` manually
+- Cached `Chem.Mol` objects in both `BBLibrary._mols` and `ReactionPipeline._mols` (`{smiles: Mol}`), populated during construction and shared with derived pipelines. `get_mols()` on both classes returns a copy. When running serially (`n_cores=1`), `property()` and `write_sdf()` use the cached Mol objects to skip redundant `Chem.MolFromSmiles` calls, speeding up property computation and molblock generation
+- `ReactionPipeline(library, *, limit=None, shuffle=False, random_seed=2026)`: three new constructor arguments for small-scale testing. `react()` shuffles the partner library with the given `random_seed` when `shuffle=True`, then takes only the first `limit` building blocks (skipping the rest). `react()` accepts the same three keyword arguments to override the class defaults for one call; `None` means "use the class setting"
+- `BBLibrary.write_polars()` returns a Polars DataFrame with `smiles`, `name`, `label` columns
+- `ReactionPipeline.write_polars()` returns a Polars DataFrame matching `write_csv()` columns (including property columns when `property()` has been called). Polars is an optional dependency (`pip install rxnpipeline[polars]`)
+
+### Changed
+
+- `polars>=0.20` added as an optional dependency (`[project.optional-dependencies].polars`); `write_polars()` imports it lazily, so it is only required when called
+
 ## [0.3.0] - Unreleased
 
 ### Added
