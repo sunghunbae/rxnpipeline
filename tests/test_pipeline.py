@@ -387,7 +387,7 @@ def test_pipeline_settings_are_shared_by_every_step(acids, amines, monkeypatch, 
     used: list[tuple[int, bool]] = []
     real = pipeline_mod._properties_of
 
-    def spy_props(smiles, *, n_cores, progress, desc):
+    def spy_props(smiles, *, n_cores, progress, desc, mols=None):
         used.append((n_cores, progress))
         return real(smiles, n_cores=1, progress=False, desc=desc)
 

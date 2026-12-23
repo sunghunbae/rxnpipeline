@@ -404,12 +404,12 @@ missing parent folders and logs a warning for a relative output path.
 ### Deprotection
 
 Vendor building blocks often carry protecting groups (Boc, Fmoc, TBDMS, etc.)
-that survive reaction conditions: enumerate with the protected building
-blocks, then deprotect the products. `deprotect_smiles` uses 21 of the 25
-built-in RDKit `rdDeprotect` rules plus 22 custom rules. Four built-in rules
-are left out by default: three amine rules because they would also undo bonds
-formed by the enumerated reaction, and the Acetal/Ketal rule because it does
-not give back the carbonyl:
+that survive reaction conditions.  rxnpipeline supports two deprotection
+strategies — **pre-enumeration** (preferred) and **post-enumeration** —
+and uses 21 of the 25 built-in RDKit `rdDeprotect` rules plus 22 custom
+rules (43 total; see [Deprotection rules](#deprotection-rules)).
+
+Four built-in rules are left out by default:
 
 * N-acetyl and N-benzoyl would cleave amides from `amide_coupling` with acetic
   or benzoic acid; use `get_deprotections(include_n_acyl=True)` to turn them
@@ -427,11 +427,17 @@ Bn, PMB and MOM on aromatic ring nitrogens are not removed by default either,
 because `sn2_nheterocycle` makes those N-alkyl azoles; use
 `get_deprotections(include_aromatic_n_alkyl=True)` to remove them.
 
-The simplest way is to pass `deprotect=True` to `react()`.  Each building
-block is deprotected before enumeration, and the freed sites are temporarily
-capped with an inert `[Xe]` atom so they cannot participate in the reaction.
-After enumeration the caps are removed and the hydrogens restored.
-Stereochemistry (R/S and E/Z) is preserved.
+#### Pre-enumeration deprotection: `react(deprotect=True)` (preferred)
+
+The **preferred** approach deprotects building blocks **before** enumeration.
+Each building block is deprotected, and freed sites are temporarily capped
+with an inert `[Xe]` atom so they cannot participate in the reaction.  After
+enumeration the caps are removed and the hydrogens restored.  Stereochemistry
+(R/S and E/Z) is preserved.
+
+Because the deprotection happens before the reaction, it can never undo a
+bond that the reaction just formed — a problem that the post-enumeration
+approach can have (see below).
 
 ```python
 from rxnpipeline import ReactionPipeline
@@ -456,15 +462,37 @@ result2 = (
 )
 ```
 
-Without `deprotect=True`, use `deprotect_smiles` or the `.deprotect()` method
-after `react()`.  This applies deprotection to the products, which can
-occasionally undo a bond the reaction just formed (e.g. the methyl-ester
-rule hydrolysing an esterification product).  `deprotect=True` avoids this
-by construction.
+#### Post-enumeration deprotection: `.deprotect()` and `deprotect_smiles()`
+
+The **alternative** applies deprotection to the **products** after
+enumeration.  Use `.deprotect()` as a pipeline step or `deprotect_smiles()`
+on a single SMILES.  This can occasionally undo a bond the reaction just
+formed — for example, the methyl-ester rule hydrolysing an esterification
+product.  `react(deprotect=True)` avoids this by construction, which is why
+it is the preferred approach.
+
+```python
+from rxnpipeline import ReactionPipeline, deprotect_smiles
+
+# Pipeline: enumerate first, then deprotect the products
+result = (
+    ReactionPipeline({"OC(=O)c1ccc(NC(=O)OC(C)(C)C)cc1": "BocAA"})
+    .react({"CO": "MeOH"}, reaction_list="all")
+    .deprotect()   # removes protecting groups from the products
+    .unique()      # merge products that become identical after deprotection
+)
+
+# Standalone function: deprotect a single SMILES
+original = "CC(C)(C)OC(=O)N1CCNCC1"   # Boc-piperazine
+cleaned  = deprotect_smiles(original)  # -> "C1CNCCN1" (free piperazine)
+print(f"{original} -> {cleaned}")
+```
+
+#### Pre- vs post-enumeration comparison
 
 On the bundled test libraries (15 × 14 building blocks, 37 reactions):
 
-| | `react().deprotect()` | `react(deprotect=True)` |
+| | Post-enumeration `react().deprotect()` | Pre-enumeration `react(deprotect=True)` |
 | --- | --- | --- |
 | **Single step** | 109 products, 0.80 s | 111 products, 0.67 s |
 | **Two-step pipeline** | 249 products, 3.19 s | 234 products, 2.42 s |
