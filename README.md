@@ -1,5 +1,8 @@
 ## rxnpipeline
 
+[![CI](https://github.com/sunghunbae/rxnpipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/sunghunbae/rxnpipeline/actions/workflows/ci.yml)
+[![Docs](https://github.com/sunghunbae/rxnpipeline/actions/workflows/docs.yml/badge.svg)](https://sunghunbae.github.io/rxnpipeline/)
+
 `rxnpipeline` is an add-on package for
 [smartreact](https://github.com/MolecularAI/smartreact). It uses smartreact's
 public API, without changing it, to add:
