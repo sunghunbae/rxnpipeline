@@ -561,7 +561,11 @@ class BBLibrary(Mapping[str, str]):
             if mol is not None:
                 mol_cache[smi] = mol
         return cls._from_parts(
-            lib_dict, dict.fromkeys(library, lab), n_cores, progress, mols=mol_cache,
+            lib_dict,
+            dict.fromkeys(library, lab),
+            n_cores,
+            progress,
+            mols=mol_cache,
         )
 
     @classmethod

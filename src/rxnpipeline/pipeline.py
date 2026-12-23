@@ -264,8 +264,13 @@ def _properties_of(
     objects are passed to :func:`_properties` to avoid re-parsing SMILES.
     """
     return _per_structure(
-        _properties_chunk, _properties, smiles,
-        n_cores=n_cores, progress=progress, desc=desc, mols=mols,
+        _properties_chunk,
+        _properties,
+        smiles,
+        n_cores=n_cores,
+        progress=progress,
+        desc=desc,
+        mols=mols,
     )
 
 
@@ -279,8 +284,13 @@ def _molblocks_of(
 ) -> dict[str, str | None]:
     """``{smiles: molblock}`` (see :func:`_molblock`), in a process pool when ``n_cores > 1``."""
     return _per_structure(
-        _molblocks_chunk, _molblock, smiles,
-        n_cores=n_cores, progress=progress, desc=desc, mols=mols,
+        _molblocks_chunk,
+        _molblock,
+        smiles,
+        n_cores=n_cores,
+        progress=progress,
+        desc=desc,
+        mols=mols,
     )
 
 
@@ -1665,8 +1675,7 @@ class ReactionPipeline:
             ``self``, unchanged (properties are cached in place).
         """
         rows = self._records or [
-            ProductRecord(name, "", "", "", "", "", smi)
-            for smi, name in self._library.items()
+            ProductRecord(name, "", "", "", "", "", smi) for smi, name in self._library.items()
         ]
         structures = list(dict.fromkeys(r.final for r in rows))
         missing = [s for s in structures if s not in self._properties]

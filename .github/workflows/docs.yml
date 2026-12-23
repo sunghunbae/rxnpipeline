@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install rdkit-pypi "smartreact @ git+https://github.com/MolecularAI/smartreact@a87275ab83f7d0726d1c0756369ea99dcb84b71b"
+          pip install rdkit "smartreact @ git+https://github.com/MolecularAI/smartreact@a87275ab83f7d0726d1c0756369ea99dcb84b71b"
           pip install -e ".[docs]"
 
       - name: Build docs

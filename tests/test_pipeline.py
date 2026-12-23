@@ -1679,11 +1679,7 @@ def test_pipeline_write_polars_without_properties(acids, amines):
 
 def test_pipeline_write_polars_with_properties(acids, amines):
     pytest.importorskip("polars")
-    p = (
-        ReactionPipeline(acids, progress=False)
-        .react(amines, reaction_list=AMIDE)
-        .property()
-    )
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).property()
     df = p.write_polars()
     assert df.columns == list(CSV_COLUMNS)
     assert df.shape[0] == len(p.records)
@@ -1746,13 +1742,11 @@ def test_shuffle_with_seed_is_reproducible():
         label="amines",
     )
     # Same seed -> same subset.
-    r1 = (
-        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
-        .react(amines, reaction_list=AMIDE)
+    r1 = ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42).react(
+        amines, reaction_list=AMIDE
     )
-    r2 = (
-        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
-        .react(amines, reaction_list=AMIDE)
+    r2 = ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42).react(
+        amines, reaction_list=AMIDE
     )
     names1 = [r.reactant_b_name for r in r1.records]
     names2 = [r.reactant_b_name for r in r2.records]
@@ -1765,13 +1759,11 @@ def test_different_seed_gives_different_subset():
         {f"{'C' * i}N": f"amine_{i}" for i in range(1, 21)},
         label="amines",
     )
-    r1 = (
-        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
-        .react(amines, reaction_list=AMIDE)
+    r1 = ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42).react(
+        amines, reaction_list=AMIDE
     )
-    r2 = (
-        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=99)
-        .react(amines, reaction_list=AMIDE)
+    r2 = ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=99).react(
+        amines, reaction_list=AMIDE
     )
     names1 = {r.reactant_b_name for r in r1.records}
     names2 = {r.reactant_b_name for r in r2.records}
@@ -1822,9 +1814,7 @@ def test_limit_logged(acids, caplog):
         label="amines",
     )
     with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
-        ReactionPipeline(acids, progress=False, limit=3).react(
-            amines, reaction_list=AMIDE
-        )
+        ReactionPipeline(acids, progress=False, limit=3).react(amines, reaction_list=AMIDE)
     assert "partner library limited to 3 of 10 building blocks" in caplog.text
 
 
