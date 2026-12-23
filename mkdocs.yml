@@ -1,0 +1,102 @@
+site_name: rxnpipeline
+site_url: https://sunghunbae.github.io/rxnpipeline/
+site_description: Multi-step reaction pipelines, custom reactions and deprotection on smartreact.
+site_author: Sung-Hun Bae
+
+repo_name: sunghunbae/rxnpipeline
+repo_url: https://github.com/sunghunbae/rxnpipeline
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - content.code.annotate
+    - navigation.instant
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - toc.follow
+  icon:
+    repo: fontawesome/brands/github
+
+nav:
+  - Home: index.md
+  - Getting started: getting-started.md
+  - User guide:
+      - Building block libraries: guide/building-blocks.md
+      - Multi-step pipelines: guide/pipelines.md
+      - Deprotection: guide/deprotection.md
+      - Reaction catalogue: guide/reactions.md
+      - Custom reactions: guide/custom-reactions.md
+      - Logging: guide/logging.md
+      - Polars output: guide/polars.md
+  - API reference:
+      - rxnpipeline: api/index.md
+      - BBLibrary: api/buildingblock.md
+      - ReactionPipeline: api/pipeline.md
+      - Deprotection: api/deprotection.md
+      - Reactions: api/catalog.md
+      - Custom reactions: api/custom.md
+  - Changelog: changelog.md
+
+plugins:
+  - search
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: [src]
+          options:
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            docstring_style: numpy
+            docstring_section_style: spacy
+            merge_init_into_class: true
+            show_signature_annotations: true
+            separate_signature: true
+            signature_crossrefs: true
+            unwrap_annotated: true
+            filters:
+              - "!^_"  # exclude private members
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - toc:
+      permalink: true
+  - attr_list
+  - md_in_html
+  - tables
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/sunghunbae/rxnpipeline

@@ -738,3 +738,60 @@ def test_load_drops_keys_of_other_rules_and_rejects_unknown_keys(tmp_path, caplo
     short.write_text(text.replace("\t-\n", "\n"))
     with pytest.raises(ValueError, match="line 5"):
         BBLibrary.load(short)
+
+
+# --------------------------------------------------------------------------- #
+# 0.4.0: get_mols, write_polars, _mols cache
+# --------------------------------------------------------------------------- #
+def test_get_mols_returns_copy_with_valid_mol_objects():
+    lib = BBLibrary.from_dict({"CCO": "ethanol", "CCN": "ethylamine"}, label="test")
+    mols = lib.get_mols()
+    assert set(mols) == {"CCO", "CCN"}
+    # Every value is a valid Mol object whose canonical SMILES matches the key.
+    for smi, mol in mols.items():
+        assert mol is not None
+        assert Chem.MolToSmiles(mol) == smi
+    # Mutation of the returned dict does not affect the internal cache.
+    mols.pop("CCO")
+    assert len(lib.get_mols()) == 2  # still 2 inside
+
+
+def test_get_mols_populated_by_from_dict_and_load(tmp_path):
+    lib = BBLibrary.from_dict({"CCO": "ethanol", "c1ccccc1": "benzene"}, label="x")
+    assert len(lib.get_mols()) == len(lib)
+    path = tmp_path / "lib.smi.gz"
+    lib.save(path)
+    loaded = BBLibrary.load(path)
+    assert set(loaded.get_mols()) == set(lib.get_mols())
+    for smi, mol in loaded.get_mols().items():
+        assert Chem.MolToSmiles(mol) == smi
+
+
+def test_get_mols_populated_by_combine():
+    a = BBLibrary.from_dict({"CCO": "ethanol"}, label="a")
+    b = BBLibrary.from_dict({"CCN": "ethylamine"}, label="b")
+    combined = BBLibrary.combine(a, b)
+    assert set(combined.get_mols()) == {"CCO", "CCN"}
+
+
+def test_write_polars_columns_and_values():
+    pl = pytest.importorskip("polars")
+    lib = BBLibrary.from_dict({"CCO": "ethanol", "CCN": "ethylamine"}, label="vendor")
+    df = lib.write_polars()
+    assert isinstance(df, pl.DataFrame)
+    assert df.columns == ["smiles", "name", "label"]
+    assert df.shape == (2, 3)
+    assert set(df["smiles"].to_list()) == {"CCO", "CCN"}
+    assert set(df["name"].to_list()) == {"ethanol", "ethylamine"}
+    assert df["label"].to_list() == ["vendor", "vendor"]
+
+
+def test_write_polars_preserves_label_per_molecule():
+    pl = pytest.importorskip("polars")
+    a = BBLibrary.from_dict({"CCO": "ethanol"}, label="a")
+    b = BBLibrary.from_dict({"CCN": "ethylamine"}, label="b")
+    df = BBLibrary.combine(a, b).write_polars()
+    row_a = df.filter(pl.col("smiles") == "CCO")
+    row_b = df.filter(pl.col("smiles") == "CCN")
+    assert row_a["label"][0] == "a"
+    assert row_b["label"][0] == "b"

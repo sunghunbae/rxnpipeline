@@ -40,6 +40,10 @@ dev = [
 polars = [
     "polars>=0.20",
 ]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.25",
+]
 
 [project.urls]
 Repository = "https://github.com/sunghunbae/rxnpipeline"

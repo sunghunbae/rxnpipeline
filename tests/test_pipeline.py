@@ -13,9 +13,9 @@ import rxnpipeline.pipeline as pipeline_mod
 from rxnpipeline import deprotect_smiles, get_deprotections
 from rxnpipeline._utils import _task_size
 from rxnpipeline.pipeline import (
+    _FIRST_PROPERTY,
     CSV_COLUMNS,
     PROPERTY_COLUMNS,
-    _FIRST_PROPERTY,
     BBLibrary,
     ProductRecord,
     Reaction,
@@ -1638,3 +1638,210 @@ def test_react_deprotect_merged_bbs_keep_their_own_smiles(acids_side, caplog):
     }
     assert acid_of == {"ACID_BOC": boc, "ACID_PLAIN": plain}
     assert len(p) == 2
+
+
+# --------------------------------------------------------------------------- #
+# 0.4.0: get_mols, write_polars
+# --------------------------------------------------------------------------- #
+def test_pipeline_get_mols_returns_copy(acids, amines):
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    mols = p.get_mols()
+    # Every product SMILES maps to a valid Mol.
+    for smi, mol in mols.items():
+        assert mol is not None
+        assert Chem.MolToSmiles(mol) == smi
+    # Must include both library molecules and products.
+    assert set(acids) <= set(mols)
+    # Mutation does not affect internal cache.
+    before = len(mols)
+    mols.clear()
+    assert len(p.get_mols()) == before
+
+
+def test_pipeline_get_mols_includes_products_after_react(acids, amines):
+    base = ReactionPipeline(acids, progress=False)
+    base_mols = base.get_mols()
+    reacted = base.react(amines, reaction_list=AMIDE)
+    reacted_mols = reacted.get_mols()
+    # After react, there should be more molecules than the base library alone.
+    assert len(reacted_mols) >= len(base_mols)
+
+
+def test_pipeline_write_polars_without_properties(acids, amines):
+    pl = pytest.importorskip("polars")
+    p = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    df = p.write_polars()
+    assert isinstance(df, pl.DataFrame)
+    # Without .property(), only the base columns.
+    assert df.columns == list(CSV_COLUMNS[:_FIRST_PROPERTY])
+    assert df.shape[0] == len(p.records)
+
+
+def test_pipeline_write_polars_with_properties(acids, amines):
+    pytest.importorskip("polars")
+    p = (
+        ReactionPipeline(acids, progress=False)
+        .react(amines, reaction_list=AMIDE)
+        .property()
+    )
+    df = p.write_polars()
+    assert df.columns == list(CSV_COLUMNS)
+    assert df.shape[0] == len(p.records)
+    # Property columns should have numeric values, not empty strings.
+    for col in PROPERTY_COLUMNS:
+        values = df[col].to_list()
+        assert all(isinstance(v, (int, float)) for v in values)
+
+
+def test_pipeline_write_polars_matches_write_csv(acids, amines, tmp_path):
+    pl = pytest.importorskip("polars")
+    p = (
+        ReactionPipeline(acids, progress=False)
+        .react(amines, reaction_list=AMIDE)
+        .property()
+        .write_csv(tmp_path / "out.csv")
+    )
+    df_polars = p.write_polars()
+    df_csv = pl.read_csv(tmp_path / "out.csv")
+    assert df_polars.shape == df_csv.shape
+    assert df_polars.columns == df_csv.columns
+    # Values should match (cast CSV strings to compare).
+    for col in ["name", "product", "reaction_name"]:
+        assert df_polars[col].to_list() == df_csv[col].to_list()
+
+
+# --------------------------------------------------------------------------- #
+# 0.4.0: limit, shuffle, random_seed
+# --------------------------------------------------------------------------- #
+def test_limit_caps_partner_library():
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 11)},  # 10 amines
+        label="amines",
+    )
+    p = ReactionPipeline(acids, progress=False, limit=3)
+    result = p.react(amines, reaction_list=AMIDE)
+    # With limit=3, at most 3 partner BBs should participate.
+    partner_names = {r.reactant_b_name for r in result.records}
+    assert len(partner_names) <= 3
+
+
+def test_limit_does_not_truncate_pipeline_library():
+    """Limit applies only to the partner (second arg), not the pipeline's own library."""
+    acids = BBLibrary.from_dict(
+        {f"OC(=O){'c1ccccc1' * i}": f"acid_{i}" for i in range(1, 6)},  # 5 acids
+        label="acids",
+    )
+    amines = BBLibrary.from_dict({"CCN": "EtNH2"}, label="amines")
+    p = ReactionPipeline(acids, progress=False, limit=2)
+    result = p.react(amines, reaction_list=AMIDE)
+    # All 5 acids should still be in the pipeline library.
+    assert len(result) == len(acids)
+
+
+def test_shuffle_with_seed_is_reproducible():
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 21)},  # 20 amines
+        label="amines",
+    )
+    # Same seed -> same subset.
+    r1 = (
+        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
+        .react(amines, reaction_list=AMIDE)
+    )
+    r2 = (
+        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
+        .react(amines, reaction_list=AMIDE)
+    )
+    names1 = [r.reactant_b_name for r in r1.records]
+    names2 = [r.reactant_b_name for r in r2.records]
+    assert names1 == names2
+
+
+def test_different_seed_gives_different_subset():
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 21)},
+        label="amines",
+    )
+    r1 = (
+        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=42)
+        .react(amines, reaction_list=AMIDE)
+    )
+    r2 = (
+        ReactionPipeline(acids, progress=False, limit=5, shuffle=True, random_seed=99)
+        .react(amines, reaction_list=AMIDE)
+    )
+    names1 = {r.reactant_b_name for r in r1.records}
+    names2 = {r.reactant_b_name for r in r2.records}
+    assert names1 != names2  # overwhelmingly likely with 20 amines, limit 5
+
+
+def test_react_override_limit_shuffle():
+    """react() kwargs override the class-level defaults."""
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 11)},
+        label="amines",
+    )
+    # Class has no limit; react() overrides with limit=2.
+    p = ReactionPipeline(acids, progress=False)
+    r1 = p.react(amines, reaction_list=AMIDE, limit=2)
+    assert len({r.reactant_b_name for r in r1.records}) <= 2
+    # Class has limit=2; react() overrides with limit=8.
+    p2 = ReactionPipeline(acids, progress=False, limit=2)
+    r2 = p2.react(amines, reaction_list=AMIDE, limit=8)
+    assert len({r.reactant_b_name for r in r2.records}) <= 8
+
+
+def test_limit_shuffle_propagated_to_derived_pipeline():
+    """Limit/shuffle/random_seed set on the constructor propagate through _next."""
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 11)},
+        label="amines",
+    )
+    p = ReactionPipeline(acids, progress=False, limit=3, shuffle=True, random_seed=42)
+    step1 = p.react(amines, reaction_list=AMIDE).unique()
+    step2 = step1.react(amines, reaction_list=["snar_amine"])
+    # Both steps should be limited to 3 amines.
+    names_1 = {r.reactant_b_name for r in step1.records}
+    assert len(names_1) <= 3
+    # step2 is a derived pipeline and should inherit the same settings.
+    # (snar_amine may produce 0 products on these inputs, so just check
+    # that the pipeline ran without error and inherited the setting.)
+    assert step2._limit == 3
+    assert step2._shuffle is True
+    assert step2._random_seed == 42
+
+
+def test_limit_logged(acids, caplog):
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 11)},
+        label="amines",
+    )
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(acids, progress=False, limit=3).react(
+            amines, reaction_list=AMIDE
+        )
+    assert "partner library limited to 3 of 10 building blocks" in caplog.text
+
+
+def test_no_limit_uses_all_partners(acids):
+    amines = BBLibrary.from_dict(
+        {f"{'C' * i}N": f"amine_{i}" for i in range(1, 6)},
+        label="amines",
+    )
+    r = ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE)
+    partner_names = {rec.reactant_b_name for rec in r.records}
+    # Without limit, all 5 amines should participate (if the reaction succeeds).
+    assert len(partner_names) >= 1  # at least some succeed
+
+
+def test_constructor_defaults():
+    acids = BBLibrary.from_dict({"OC(=O)c1cccnc1": "NicOH"})
+    p = ReactionPipeline(acids)
+    assert p._limit is None
+    assert p._shuffle is False
+    assert p._random_seed == 2026

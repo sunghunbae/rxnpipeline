@@ -26,7 +26,10 @@ import mmap
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import polars
 
 import rdkit
 from rdkit import Chem
@@ -557,7 +560,9 @@ class BBLibrary(Mapping[str, str]):
             mol = Chem.MolFromSmiles(smi)
             if mol is not None:
                 mol_cache[smi] = mol
-        return cls._from_parts(lib_dict, dict.fromkeys(library, lab), n_cores, progress, mols=mol_cache)
+        return cls._from_parts(
+            lib_dict, dict.fromkeys(library, lab), n_cores, progress, mols=mol_cache,
+        )
 
     @classmethod
     def combine(cls, *libraries: Mapping[str, str]) -> BBLibrary:
@@ -727,7 +732,7 @@ class BBLibrary(Mapping[str, str]):
         """Return a copy of the cached ``{smiles: Mol}`` dictionary."""
         return dict(self._mols)
 
-    def write_polars(self) -> "polars.DataFrame":
+    def write_polars(self) -> polars.DataFrame:
         """Return a Polars :class:`~polars.DataFrame` of the library.
 
         Columns: ``smiles``, ``name``, ``label``.

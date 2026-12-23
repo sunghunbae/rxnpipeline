@@ -84,7 +84,10 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
+
+if TYPE_CHECKING:
+    import polars
 
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Crippen, Descriptors, rdMolDescriptors
@@ -1690,7 +1693,7 @@ class ReactionPipeline:
         """Return a copy of the cached ``{smiles: Mol}`` dictionary."""
         return dict(self._mols)
 
-    def write_polars(self) -> "polars.DataFrame":
+    def write_polars(self) -> polars.DataFrame:
         """Return a Polars :class:`~polars.DataFrame` of the product records.
 
         Columns match :meth:`write_csv`: :data:`CSV_COLUMNS` when
