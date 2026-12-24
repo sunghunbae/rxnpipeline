@@ -37,6 +37,20 @@ Each product carries full provenance as a
 | `reaction_name` | Which reaction was applied |
 | `final` | Final product SMILES (after deprotection if applicable) |
 
+## HTML and PDF reports
+
+`write_html(filename, *, limit=50)` and `write_pdf(filename, *, limit=50)`
+write the first `limit` rows of `write_csv()` (`None` = all rows) with a
+drawing of each `reactant_a`, `reactant_b`, `product` and `deprotected`
+structure. The HTML file is self-contained: each distinct structure is one
+inline SVG `<symbol>`, reused with `<use>`. `write_pdf()` needs ReportLab
+(`pip install "rxnpipeline[pdf]"`).
+
+```python
+result.write_html("/data/out/products.html")          # first 50 rows
+result.write_pdf("/data/out/products.pdf", limit=20)
+```
+
 ## Small-scale testing
 
 ```python
@@ -54,6 +68,10 @@ test = (
 | `limit` | `None` (no limit) | `None` (use class setting) | Max partner BBs per step |
 | `shuffle` | `False` | `None` (use class setting) | Randomise partner order before limiting |
 | `random_seed` | `2026` | `None` (use class setting) | Seed for the shuffle |
+| `report_unreacted` | `False` | `None` (use class setting) | Also log SMILES and name of each reactant that gave no product |
+
+Every `react()` step logs the number of reactants, reacted and unreacted
+reactants of the library and of the partner, whatever `report_unreacted` is.
 
 ## Parallel runs and the spawn start method
 

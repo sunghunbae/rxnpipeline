@@ -2,6 +2,20 @@
 
 This follows the guideline on [keep a changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-24
+
+### Added
+
+- `ReactionPipeline.write_html(filename, *, limit=50)` writes the first `limit` rows of `write_csv()` (`None` = all rows) as one self-contained HTML file: the same columns and values, with an RDKit SVG drawing above each `reactant_a`, `reactant_b`, `product` and `deprotected` SMILES. Each distinct structure is stored once as an SVG `<symbol>` and referenced with `<use>`, so repeated building blocks do not grow the file
+- `ReactionPipeline.write_pdf(filename, *, limit=50)` writes the same rows to a landscape A4 PDF, one block per row with the four structures, their SMILES and the other columns. Each distinct structure is rendered once and stored once in the PDF
+- Both log (INFO) and note in the file how many rows `limit` left out, reject a negative or non-integer `limit` before opening the file, and count structures RDKit cannot draw in a warning (the row is still written, with its SMILES)
+- `ReactionPipeline(report_unreacted=False)` and `react(report_unreacted=None)`: with True, every `react()` step logs (INFO) the SMILES and name of each reactant of the library and of the partner that gave no product (no matching template, or only invalid products). `react()` overrides the constructor setting for one step; derived pipelines inherit it
+- Every `react()` step now logs the number of reactants, reacted and unreacted reactants of the library and of the partner, whatever `report_unreacted` is
+
+### Changed
+
+- `reportlab>=3.6` added as an optional dependency (`pip install "rxnpipeline[pdf]"`); `write_pdf()` imports it lazily and raises `ImportError` with the install command when it is missing. CI installs it
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

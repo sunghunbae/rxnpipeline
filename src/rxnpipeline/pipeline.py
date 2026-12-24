@@ -16,8 +16,8 @@ This module provides:
   into a given product.
 * :class:`ReactionPipeline` -- a fluent (method-chaining) workflow that runs a
   sequence of reaction, deprotection and filter steps on a library, keeps the
-  provenance of every product, and writes the result to CSV, SDF or SMILES
-  files.
+  provenance of every product, and writes the result to CSV, SDF, SMILES,
+  HTML or PDF files.
 
 Every pipeline step returns a **new** :class:`ReactionPipeline`; the receiver
 and all inputs are never modified, so intermediate states can be reused.
@@ -49,6 +49,8 @@ Example
             .write_csv("/data/out/products.csv")
             .write_sdf("/data/out/products.sdf")
             .write_smi("/data/out/products.smi")
+            .write_html("/data/out/products.html")  # first 50 rows, with structures
+            .write_pdf("/data/out/products.pdf", limit=20)
         )
         print(len(result), result.history)
 
@@ -76,6 +78,8 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import html
+import io
 import itertools
 import logging
 import random
@@ -84,13 +88,14 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 if TYPE_CHECKING:
     import polars
 
 from rdkit import Chem
 from rdkit.Chem import QED, AllChem, Crippen, Descriptors, rdMolDescriptors
+from rdkit.Chem.Draw import rdMolDraw2D
 from smartreact import ReactionEnumerator, ReactionResult
 from tqdm.auto import tqdm
 
@@ -166,6 +171,12 @@ _MolblockCache = dict[str, str | None]
 # V2000 block of an empty molecule, without its title line
 _EMPTY_MOLBLOCK: str = Chem.MolToMolBlock(Chem.Mol()).split("\n", 1)[1]
 _UNCHECKED: tuple[Keys, Keys] = (frozenset(), frozenset())
+# SMILES columns of CSV_COLUMNS that write_html() and write_pdf() depict
+_STRUCTURE_COLUMNS: tuple[str, ...] = ("reactant_a", "reactant_b", "product", "deprotected")
+# Size of one structure depiction: SVG user units in write_html(), points in write_pdf()
+_DEPICTION_WIDTH, _DEPICTION_HEIGHT = 240, 180
+# write_pdf() renders PNGs at this multiple of the printed size
+_PNG_SCALE = 2
 
 R = TypeVar("R")
 
@@ -247,6 +258,99 @@ def _molblock(smiles: str, mol: Chem.Mol | None = None) -> tuple[str | None, str
 def _molblocks_chunk(smiles: list[str]) -> list[tuple[str | None, str | None]]:
     """Worker function: :func:`_molblock` of each SMILES (warnings go back to the caller)."""
     return [_molblock(s) for s in smiles]
+
+
+def _draw(drawer: rdMolDraw2D.MolDraw2D, smiles: str, mols: Mapping[str, Chem.Mol]) -> str | None:
+    """Draw *smiles* with *drawer*; return a warning message if it failed, else ``None``.
+
+    A cached molecule from *mols* is copied first, so drawing never changes
+    the pipeline's cached ``Chem.Mol`` objects.  Set the drawer's options
+    before calling.
+    """
+    cached = mols.get(smiles)
+    mol = Chem.Mol(cached) if cached is not None else Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return f"Depiction skipped (unparseable SMILES): {smiles}"
+    try:
+        drawer.DrawMolecule(mol)
+        drawer.FinishDrawing()
+    except Exception as exc:  # RDKit errors are untyped; reported with the SMILES
+        return f"Depiction failed for {smiles}: {_exc_text(exc)}"
+    return None
+
+
+def _log_unreacted(
+    label: str,
+    library_a: Mapping[str, str],
+    library_b: Mapping[str, str],
+    reacted_a: set[str],
+    reacted_b: set[str],
+    cap_map_a: Mapping[str, str],
+    cap_map_b: Mapping[str, str],
+    report: bool,
+) -> None:
+    """Log how many reactants of each library of a :meth:`ReactionPipeline.react` step reacted.
+
+    *library_a* / *library_b* are the libraries as enumerated (after
+    ``limit`` and, when deprotecting, capped); *reacted_a* / *reacted_b*
+    hold their SMILES that gave at least one kept product.  With *report*,
+    every unreacted reactant is logged with its original SMILES and name.
+    """
+    for role, library, reacted, cap_map in (
+        ("library", library_a, reacted_a, cap_map_a),
+        ("partner", library_b, reacted_b, cap_map_b),
+    ):
+        unreacted = [s for s in library if s not in reacted]
+        logger.info(
+            "%s: %s reactants: %d total, %d reacted, %d unreacted",
+            label,
+            role,
+            len(library),
+            len(library) - len(unreacted),
+            len(unreacted),
+        )
+        if report:
+            for smi in unreacted:
+                logger.info(
+                    "%s: unreacted %s reactant %s %s",
+                    label,
+                    role,
+                    cap_map.get(smi, smi),
+                    library[smi],
+                )
+
+
+def _svg_body(smiles: str, mols: Mapping[str, Chem.Mol]) -> tuple[str | None, str | None]:
+    """Inner SVG elements of a depiction of *smiles* (no ``<svg>`` wrapper), and a warning.
+
+    The result goes into an SVG ``<symbol>`` with ``viewBox="0 0 W H"``
+    (:data:`_DEPICTION_WIDTH` x :data:`_DEPICTION_HEIGHT`).
+    """
+    drawer = rdMolDraw2D.MolDraw2DSVG(_DEPICTION_WIDTH, _DEPICTION_HEIGHT)
+    # no background <rect>: smaller, transparent (RDKit's stubs mistype this attribute)
+    drawer.drawOptions().clearBackground = False  # type: ignore[assignment]
+    if problem := _draw(drawer, smiles, mols):
+        return None, problem
+    svg = drawer.GetDrawingText()
+    start = svg.find(">", svg.find("<svg")) + 1
+    end = svg.rfind("</svg>")
+    if start <= 0 or end < start:
+        return None, f"Depiction failed for {smiles}: unexpected SVG output from RDKit"
+    return svg[start:end].replace("<!-- END OF HEADER -->", "").strip(), None
+
+
+def _png(smiles: str, mols: Mapping[str, Chem.Mol]) -> tuple[bytes | None, str | None]:
+    """PNG depiction of *smiles* (:data:`_PNG_SCALE` x the printed size), and a warning.
+
+    The background is white (no alpha channel), so the PDF stores one image
+    object per structure and no soft mask.
+    """
+    drawer = rdMolDraw2D.MolDraw2DCairo(
+        _DEPICTION_WIDTH * _PNG_SCALE, _DEPICTION_HEIGHT * _PNG_SCALE
+    )
+    if problem := _draw(drawer, smiles, mols):
+        return None, problem
+    return drawer.GetDrawingText(), None
 
 
 def _properties_of(
@@ -659,6 +763,11 @@ class ReactionPipeline:
         the ``limit`` selects a random subset.
     random_seed : int, default 2026
         Seed for the shuffle.
+    report_unreacted : bool, default False
+        In every :meth:`react` step, also log the SMILES and name of each
+        reactant that gave no product.  The numbers of reactants, reacted
+        and unreacted reactants are logged either way.  :meth:`react`
+        accepts ``report_unreacted=`` to override it for one step.
 
     Examples
     --------
@@ -697,6 +806,7 @@ class ReactionPipeline:
         limit: int | None = None,
         shuffle: bool = False,
         random_seed: int = 2026,
+        report_unreacted: bool = False,
     ) -> None:
         if not isinstance(library, Mapping):
             raise TypeError(f"library must be a Mapping[str, str], got {type(library).__name__}")
@@ -740,6 +850,7 @@ class ReactionPipeline:
         self._limit = limit
         self._shuffle = shuffle
         self._random_seed = random_seed
+        self._report_unreacted = report_unreacted
 
     @property
     def n_cores(self) -> int:
@@ -782,6 +893,7 @@ class ReactionPipeline:
         new._limit = self._limit
         new._shuffle = self._shuffle
         new._random_seed = self._random_seed
+        new._report_unreacted = self._report_unreacted
         logger.debug("Step %s: %d molecules, %d records", step, len(library), len(records))
         return new
 
@@ -943,6 +1055,7 @@ class ReactionPipeline:
         limit: int | None = None,
         shuffle: bool | None = None,
         random_seed: int | None = None,
+        report_unreacted: bool | None = None,
     ) -> ReactionPipeline:
         """Enumerate all ``current library x partner`` pairs.
 
@@ -1031,6 +1144,15 @@ class ReactionPipeline:
         random_seed : int or None, optional
             Seed for the shuffle.  ``None`` means use the pipeline's
             :attr:`_random_seed`.
+        report_unreacted : bool or None, optional
+            Also log (INFO) the SMILES and name of every reactant of the
+            current library and of *partner* that gave no product, i.e.
+            matched no template of *reaction_list* with any reactant of the
+            other library, or gave only products that were dropped as
+            invalid.  The numbers of reactants, reacted and unreacted
+            reactants of both libraries are logged whether or not this is
+            set.  ``None`` means use the pipeline's setting (default
+            False).
 
         Notes
         -----
@@ -1139,12 +1261,14 @@ class ReactionPipeline:
             library_a = capped_a
             library_b = capped_b
 
+        report = self._report_unreacted if report_unreacted is None else report_unreacted
         if parallel is None:
             parallel = n_cores != 1
         if not library_a or not library_b:
             logger.warning(
                 "%s: empty input (%d x %d); no products", label, len(library_a), len(library_b)
             )
+            _log_unreacted(label, library_a, library_b, set(), set(), cap_map_a, cap_map_b, report)
             return self._next(label, {}, ())
 
         if chunk_size < 1:
@@ -1182,6 +1306,9 @@ class ReactionPipeline:
         n_hits = n_dup = 0  # n_dup: records whose product an earlier record already gave
         invalid: set[str] = set()  # products RDKit cannot parse, dropped
         n_invalid_records = 0
+        # reactants (as enumerated, i.e. capped when deprotecting) with a kept record
+        reacted_a: set[str] = set()
+        reacted_b: set[str] = set()
         # Bundled reactions run in smartreact's ReactionEnumerator, custom ones
         # in CustomReactionEnumerator; the results of each chunk are merged in
         # pair order, bundled before custom within a pair.
@@ -1272,6 +1399,8 @@ class ReactionPipeline:
                             continue
                         else:
                             products[final_product] = name
+                        reacted_a.add(result.reactant_a)
+                        reacted_b.add(result.reactant_b)
                         records.append(
                             ProductRecord(
                                 name=name,
@@ -1302,6 +1431,9 @@ class ReactionPipeline:
                 len(invalid),
                 n_invalid_records,
             )
+        _log_unreacted(
+            label, library_a, library_b, reacted_a, reacted_b, cap_map_a, cap_map_b, report
+        )
         return self._next(label, products, tuple(records), keys)
 
     def _compute_keys(
@@ -1554,6 +1686,332 @@ class ReactionPipeline:
             )
         logger.info("write_sdf: %d records -> %s", n_rows, out)
         return self
+
+    def write_html(self, filename: str | Path, *, limit: int | None = 50) -> ReactionPipeline:
+        """Write the first *limit* rows of :meth:`write_csv` as one self-contained HTML file.
+
+        The table has the same columns and values as the CSV file.  The
+        SMILES columns (``reactant_a``, ``reactant_b``, ``product`` and
+        ``deprotected``) also show the structure as an inline SVG drawing
+        above the SMILES.  Each distinct structure is drawn once, as an SVG
+        ``<symbol>`` at the top of the file, and every cell that shows it
+        refers to it with ``<use>``, so building blocks that occur in many
+        rows do not make the file larger.  The file needs no images,
+        scripts or network access.
+
+        Parameters
+        ----------
+        filename : str or Path
+            Output file.  Prefer an absolute path; parent folders are created
+            and an existing file is overwritten.
+        limit : int or None, default 50
+            Write at most this many rows, from the start of the output.
+            ``None`` writes all rows.  When rows are left out, an INFO log
+            message and a note in the file say how many.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged.
+
+        Raises
+        ------
+        TypeError, ValueError
+            If *limit* is not ``None`` or a non-negative ``int``.
+
+        Notes
+        -----
+        A structure RDKit cannot parse or draw is shown as its SMILES with a
+        "no depiction" note; such structures are counted in a warning.
+        """
+        rows, n_total = self._limited_rows(limit, "write_html")
+        out = _prepare_output(filename)
+        columns = CSV_COLUMNS if self._properties else CSV_COLUMNS[:_FIRST_PROPERTY]
+        structure_idx = {columns.index(c) for c in _STRUCTURE_COLUMNS}
+        symbol_ids: dict[str, str | None] = {}  # smiles -> symbol id, None if not drawn
+        symbols: list[str] = []
+        body: list[str] = []
+        n_prop_failed = 0
+        w, h = _DEPICTION_WIDTH, _DEPICTION_HEIGHT
+        for _record, values in rows:
+            cells: list[str] = []
+            for i, value in enumerate(values):
+                text = html.escape(str(value))
+                if i not in structure_idx or value == "":
+                    cells.append(f"<td>{text}</td>")
+                    continue
+                smiles = str(value)
+                if smiles not in symbol_ids:
+                    inner, problem = _svg_body(smiles, self._mols)
+                    if problem:
+                        logger.warning("write_html: %s", problem)
+                        symbol_ids[smiles] = None
+                    else:
+                        sid = f"m{len(symbols)}"
+                        symbols.append(f'<symbol id="{sid}" viewBox="0 0 {w} {h}">{inner}</symbol>')
+                        symbol_ids[smiles] = sid
+                ref = symbol_ids[smiles]
+                picture = (
+                    f'<svg class="mol" viewBox="0 0 {w} {h}" role="img" aria-label="{text}">'
+                    f'<use href="#{ref}"/></svg>'
+                    if ref
+                    else '<p class="err">no depiction</p>'
+                )
+                cells.append(f'<td class="s">{picture}<p class="smi">{text}</p></td>')
+            n_prop_failed += bool(self._properties) and values[_FIRST_PROPERTY] == ""
+            body.append(f"<tr>{''.join(cells)}</tr>")
+        n_failed = sum(sid is None for sid in symbol_ids.values())
+        steps = " -> ".join(self._history) or "start"
+        note = f"{len(rows)} of {n_total} rows" + (
+            f" (limit={limit}; {n_total - len(rows)} rows not written)"
+            if len(rows) < n_total
+            else ""
+        )
+        header = "".join(f"<th>{html.escape(c)}</th>" for c in columns)
+        style = (
+            "body{font-family:system-ui,sans-serif;font-size:13px;margin:16px}"
+            "table{border-collapse:collapse}"
+            "th,td{border:1px solid #ccc;padding:4px;vertical-align:top}"
+            "th{background:#f2f2f2;position:sticky;top:0}"
+            f"td.s{{width:{w}px}}"
+            f"svg.mol{{display:block;width:{w}px;height:{h}px}}"
+            "p{margin:0}"
+            "p.smi{font-family:monospace;font-size:11px;word-break:break-all}"
+            "p.err{color:#b00;font-style:italic}"
+        )
+        with out.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(
+                '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+                f"<title>{html.escape(out.stem)}</title>\n<style>{style}</style>\n</head>\n<body>\n"
+                f"<h1>{html.escape(out.stem)}</h1>\n"
+                f"<p>{html.escape(note)}. Steps: {html.escape(steps)}</p>\n"
+                '<svg xmlns="http://www.w3.org/2000/svg" style="display:none">\n'
+            )
+            fh.writelines(f"{s}\n" for s in symbols)
+            fh.write(f"</svg>\n<table>\n<thead><tr>{header}</tr></thead>\n<tbody>\n")
+            fh.writelines(f"{row}\n" for row in body)
+            fh.write("</tbody>\n</table>\n</body>\n</html>\n")
+        if n_failed:
+            logger.warning(
+                "write_html: %d of %d structures could not be drawn (shown as SMILES only)",
+                n_failed,
+                len(symbol_ids),
+            )
+        if n_prop_failed:
+            logger.warning(
+                "write_html: properties missing for %d of %d rows", n_prop_failed, len(rows)
+            )
+        logger.info("write_html: %d rows, %d structures -> %s", len(rows), len(symbol_ids), out)
+        return self
+
+    def write_pdf(self, filename: str | Path, *, limit: int | None = 50) -> ReactionPipeline:
+        """Write the first *limit* rows of :meth:`write_csv` as a PDF file with structures.
+
+        Each row is one block on a landscape A4 page: the compound name, the
+        structures of ``reactant_a``, ``reactant_b``, ``product`` and
+        ``deprotected`` with their SMILES, and a table of the other columns
+        (reactant names, reaction name and, after :meth:`property`, the
+        :data:`PROPERTY_COLUMNS`).  So the PDF holds the same values as the
+        CSV file.  Each distinct structure is rendered once; the PDF stores
+        it once however many rows show it.
+
+        Requires ``reportlab`` (``pip install "rxnpipeline[pdf]"``).
+
+        Parameters
+        ----------
+        filename : str or Path
+            Output file.  Prefer an absolute path; parent folders are created
+            and an existing file is overwritten.
+        limit : int or None, default 50
+            Write at most this many rows, from the start of the output.
+            ``None`` writes all rows.  When rows are left out, an INFO log
+            message and a note on the first page say how many.
+
+        Returns
+        -------
+        ReactionPipeline
+            ``self``, unchanged.
+
+        Raises
+        ------
+        ImportError
+            If ``reportlab`` is not installed.
+        TypeError, ValueError
+            If *limit* is not ``None`` or a non-negative ``int``.
+
+        Notes
+        -----
+        A structure RDKit cannot parse or draw is shown as its SMILES with a
+        "no depiction" note; such structures are counted in a warning.
+        """
+        rows, n_total = self._limited_rows(limit, "write_pdf")
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4, landscape
+            from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+            from reportlab.lib.units import mm
+            from reportlab.platypus import (
+                Image,
+                KeepTogether,
+                Paragraph,
+                SimpleDocTemplate,
+                Spacer,
+                Table,
+                TableStyle,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                'write_pdf() requires reportlab: pip install "rxnpipeline[pdf]"'
+            ) from exc
+        out = _prepare_output(filename)
+        columns = CSV_COLUMNS if self._properties else CSV_COLUMNS[:_FIRST_PROPERTY]
+        structure_idx = [columns.index(c) for c in _STRUCTURE_COLUMNS]
+        other_idx = [i for i, c in enumerate(columns) if c != "name" and i not in structure_idx]
+
+        styles = getSampleStyleSheet()
+        small = ParagraphStyle("small", parent=styles["BodyText"], fontSize=7, leading=8.5)
+        smiles_style = ParagraphStyle(
+            "smiles", parent=small, fontName="Courier", wordWrap="CJK", alignment=1
+        )
+        head_style = ParagraphStyle("head", parent=small, fontName="Helvetica-Bold")
+        err_style = ParagraphStyle("err", parent=small, textColor=colors.firebrick, alignment=1)
+        grid = TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.lightgrey),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.whitesmoke),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("TOPPADDING", (0, 0), (-1, -1), 2),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+            ]
+        )
+
+        def esc(value: object) -> str:
+            return html.escape(str(value), quote=False)
+
+        page_w, _page_h = landscape(A4)
+        margin = 12 * mm
+        frame_w = page_w - 2 * margin
+        img_w = frame_w / len(structure_idx) - 8
+        img_h = img_w * _DEPICTION_HEIGHT / _DEPICTION_WIDTH
+        pngs: dict[str, bytes | None] = {}  # smiles -> PNG, None if not drawn
+        n_prop_failed = 0
+        steps = " -> ".join(self._history) or "start"
+        note = f"{len(rows)} of {n_total} rows" + (
+            f" (limit={limit}; {n_total - len(rows)} rows not written)"
+            if len(rows) < n_total
+            else ""
+        )
+        story: list[object] = [
+            Paragraph(esc(out.stem), styles["Title"]),
+            Paragraph(f"{esc(note)}. Steps: {esc(steps)}", styles["BodyText"]),
+            Spacer(1, 4 * mm),
+        ]
+        for n, (_record, values) in enumerate(rows, start=1):
+            pictures: list[object] = []
+            smiles_cells: list[object] = []
+            for i in structure_idx:
+                smiles = str(values[i])
+                smiles_cells.append(Paragraph(esc(smiles), smiles_style))
+                if not smiles:
+                    pictures.append("")
+                    continue
+                if smiles not in pngs:
+                    png, problem = _png(smiles, self._mols)
+                    if problem:
+                        logger.warning("write_pdf: %s", problem)
+                    pngs[smiles] = png
+                png = pngs[smiles]
+                pictures.append(
+                    Image(io.BytesIO(png), width=img_w, height=img_h)
+                    if png is not None
+                    else Paragraph("no depiction", err_style)
+                )
+            structures = Table(
+                [
+                    [Paragraph(esc(columns[i]), head_style) for i in structure_idx],
+                    pictures,
+                    smiles_cells,
+                ],
+                colWidths=[frame_w / len(structure_idx)] * len(structure_idx),
+                style=grid,
+            )
+            details = Table(
+                [
+                    [Paragraph(esc(columns[i]), head_style) for i in other_idx],
+                    [Paragraph(esc(values[i]), small) for i in other_idx],
+                ],
+                colWidths=[frame_w / len(other_idx)] * len(other_idx),
+                style=grid,
+            )
+            story.append(
+                KeepTogether(
+                    [
+                        Paragraph(f"{n}. {esc(values[0])}", styles["Heading4"]),
+                        structures,
+                        details,
+                        Spacer(1, 5 * mm),
+                    ]
+                )
+            )
+            n_prop_failed += bool(self._properties) and values[_FIRST_PROPERTY] == ""
+        if not rows:
+            story.append(Paragraph("No rows.", styles["BodyText"]))
+
+        def page_number(canvas: Any, doc: Any) -> None:
+            canvas.setFont("Helvetica", 7)
+            canvas.drawRightString(page_w - margin, margin / 2, f"{out.name}  page {doc.page}")
+
+        doc = SimpleDocTemplate(
+            str(out),
+            pagesize=landscape(A4),
+            leftMargin=margin,
+            rightMargin=margin,
+            topMargin=margin,
+            bottomMargin=margin,
+            title=out.stem,
+            author="rxnpipeline",
+        )
+        doc.build(story, onFirstPage=page_number, onLaterPages=page_number)
+        n_failed = sum(png is None for png in pngs.values())
+        if n_failed:
+            logger.warning(
+                "write_pdf: %d of %d structures could not be drawn (shown as SMILES only)",
+                n_failed,
+                len(pngs),
+            )
+        if n_prop_failed:
+            logger.warning(
+                "write_pdf: properties missing for %d of %d rows", n_prop_failed, len(rows)
+            )
+        logger.info("write_pdf: %d rows, %d structures -> %s", len(rows), len(pngs), out)
+        return self
+
+    def _limited_rows(
+        self, limit: int | None, caller: str
+    ) -> tuple[list[tuple[ProductRecord, PropertyValues]], int]:
+        """The first *limit* rows of :meth:`_output_rows` (all if ``None``) and the row total.
+
+        Raises ``TypeError``/``ValueError`` for a bad *limit* and logs how many
+        rows are left out when the limit cuts the output.
+        """
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise TypeError(f"{caller}: limit must be an int or None, got {limit!r}")
+            if limit < 0:
+                raise ValueError(f"{caller}: limit must be >= 0, got {limit}")
+        n_total = len(self._records) if self._records else len(self._library)
+        rows = list(itertools.islice(self._output_rows(), limit))
+        if len(rows) < n_total:
+            logger.info(
+                "%s: limit=%s, writing the first %d of %d rows (%d not written)",
+                caller,
+                limit,
+                len(rows),
+                n_total,
+                n_total - len(rows),
+            )
+        return rows, n_total
 
     def _output_rows(self) -> Iterator[tuple[ProductRecord, PropertyValues]]:
         """Yield ``(record, values)`` for each row.

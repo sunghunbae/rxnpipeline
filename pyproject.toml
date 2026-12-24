@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rxnpipeline"
-version = "0.4.0"
+version = "0.5.0"
 description = "Multi-step reaction pipelines, custom reactions and deprotection on top of smartreact"
 readme = "README.md"
 license = "Apache-2.0"
@@ -39,6 +39,9 @@ dev = [
 ]
 polars = [
     "polars>=0.20",
+]
+pdf = [
+    "reportlab>=3.6",
 ]
 docs = [
     "mkdocs-material>=9.5",
@@ -77,14 +80,14 @@ python_version = "3.10"
 files = ["src/rxnpipeline"]
 
 [[tool.mypy.overrides]]
-module = ["rdkit", "rdkit.*", "tqdm", "tqdm.*"]
+module = ["rdkit", "rdkit.*", "tqdm", "tqdm.*", "polars", "polars.*", "reportlab", "reportlab.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
 # pixi (https://pixi.sh): Python, RDKit and tqdm come from conda-forge; pixi installs
 # smartreact from the git pin in [project].dependencies and rxnpipeline in editable mode.
 [tool.pixi.workspace]
-version = "0.4.0"
+version = "0.5.0"
 channels = ["conda-forge"]
 platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
 

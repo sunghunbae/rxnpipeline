@@ -1,7 +1,11 @@
 """Tests for rxnpipeline.pipeline (BBLibrary, ReactionPipeline, compute_properties)."""
 
 import csv
+import inspect
 import logging
+import re
+import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -54,6 +58,12 @@ def amines() -> dict[str, str]:
 def read_csv(path: Path) -> list[dict[str, str]]:
     with path.open(newline="", encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
+
+
+def read_csv_rows(path: Path) -> list[list[str]]:
+    """Data rows of a CSV file as lists of strings (header skipped)."""
+    with path.open(newline="", encoding="utf-8") as fh:
+        return list(csv.reader(fh))[1:]
 
 
 def write_sdf(path: Path, entries: list[tuple[str, str]]) -> None:
@@ -1835,3 +1845,350 @@ def test_constructor_defaults():
     assert p._limit is None
     assert p._shuffle is False
     assert p._random_seed == 2026
+    assert p._report_unreacted is False
+
+
+# --------------------------------------------------------------------------- #
+# 0.5.0: report_unreacted
+# --------------------------------------------------------------------------- #
+BENZENE = canon("c1ccccc1")
+DIETHYL_ETHER = canon("CCOCC")
+BOC_ANILINE = canon("CC(C)(C)OC(=O)Nc1ccccc1")
+
+
+@pytest.fixture()
+def mixed_acids() -> dict[str, str]:
+    return {NICOTINIC_ACID: "NicOH", BENZENE: "benzene"}
+
+
+@pytest.fixture()
+def mixed_amines() -> dict[str, str]:
+    return {canon(ETHYLAMINE): "EtNH2", BOC_PIPERAZINE: "BocPip", DIETHYL_ETHER: "Et2O"}
+
+
+def unreacted_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if ": unreacted " in r.getMessage()]
+
+
+def test_react_logs_reactant_counts_by_default(mixed_acids, mixed_amines, caplog):
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p = ReactionPipeline(mixed_acids, progress=False).react(mixed_amines, reaction_list=AMIDE)
+    assert "react(amide_coupling): library reactants: 2 total, 1 reacted, 1 unreacted" in (
+        caplog.text
+    )
+    assert "react(amide_coupling): partner reactants: 3 total, 2 reacted, 1 unreacted" in (
+        caplog.text
+    )
+    assert unreacted_lines(caplog) == []  # no per-reactant lines unless asked
+    # the counts agree with the records
+    assert {r.reactant_a for r in p.records} == {NICOTINIC_ACID}
+    assert {r.reactant_b for r in p.records} == {canon(ETHYLAMINE), BOC_PIPERAZINE}
+
+
+def test_report_unreacted_lists_smiles_and_name(mixed_acids, mixed_amines, caplog):
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(mixed_acids, progress=False, report_unreacted=True).react(
+            mixed_amines, reaction_list=AMIDE
+        )
+    assert unreacted_lines(caplog) == [
+        f"react(amide_coupling): unreacted library reactant {BENZENE} benzene",
+        f"react(amide_coupling): unreacted partner reactant {DIETHYL_ETHER} Et2O",
+    ]
+    assert "library reactants: 2 total, 1 reacted, 1 unreacted" in caplog.text
+
+
+def test_react_report_unreacted_overrides_constructor(mixed_acids, mixed_amines, caplog):
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(mixed_acids, progress=False, report_unreacted=True).react(
+            mixed_amines, reaction_list=AMIDE, report_unreacted=False
+        )
+    assert unreacted_lines(caplog) == []
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(mixed_acids, progress=False).react(
+            mixed_amines, reaction_list=AMIDE, report_unreacted=True
+        )
+    assert len(unreacted_lines(caplog)) == 2
+
+
+def test_report_unreacted_propagates_to_derived_pipelines(mixed_acids, mixed_amines, caplog):
+    p = ReactionPipeline(mixed_acids, progress=False, report_unreacted=True)
+    step1 = p.react(mixed_amines, reaction_list=AMIDE).unique()
+    assert step1._report_unreacted is True
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        step1.react({DIETHYL_ETHER: "Et2O"}, reaction_list=AMIDE)
+    lines = unreacted_lines(caplog)
+    # nothing reacts with diethyl ether: every product of step 1 and the ether are listed
+    assert len(lines) == len(step1) + 1
+    assert f"react(amide_coupling): unreacted partner reactant {DIETHYL_ETHER} Et2O" in lines
+    assert f"library reactants: {len(step1)} total, 0 reacted, {len(step1)} unreacted" in (
+        caplog.text
+    )
+
+
+def test_report_unreacted_with_deprotect_shows_original_smiles(mixed_acids, caplog):
+    # Boc-aniline is deprotected and capped, so its freed N cannot react.
+    amines = {canon(ETHYLAMINE): "EtNH2", BOC_ANILINE: "BocAniline"}
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(mixed_acids, progress=False, report_unreacted=True).react(
+            amines, reaction_list=AMIDE, deprotect=True
+        )
+    lines = unreacted_lines(caplog)
+    label = "react(amide_coupling; deprotect)"
+    assert f"{label}: unreacted partner reactant {BOC_ANILINE} BocAniline" in lines
+    assert all("[Xe]" not in line for line in lines)
+
+
+def test_report_unreacted_counts_after_limit(caplog):
+    acids = {NICOTINIC_ACID: "NicOH"}
+    partner = {DIETHYL_ETHER: "Et2O", **many_amines(5)}  # ether first, so limit=2 keeps it
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(acids, progress=False, report_unreacted=True).react(
+            partner, reaction_list=AMIDE, limit=2
+        )
+    assert "partner reactants: 2 total, 1 reacted, 1 unreacted" in caplog.text
+    assert len(unreacted_lines(caplog)) == 1
+
+
+def test_report_unreacted_on_empty_partner(acids, caplog):
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline(acids, progress=False, report_unreacted=True).react(
+            {}, reaction_list=AMIDE
+        )
+    assert "library reactants: 1 total, 0 reacted, 1 unreacted" in caplog.text
+    assert "partner reactants: 0 total, 0 reacted, 0 unreacted" in caplog.text
+    assert unreacted_lines(caplog) == [
+        f"react(amide_coupling): unreacted library reactant {NICOTINIC_ACID} NicOH"
+    ]
+
+
+def test_reactant_with_only_invalid_products_is_unreacted(caplog):
+    # The custom SMARTS also alkylates pyridine N, giving a neutral 4-bonded N
+    # that RDKit cannot parse; that product is dropped, so pyridine is unreacted.
+    bad = Reaction("n_methylation", "[N,n:1].[CH3:2]I>>[N,n:1][C:2]")
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        ReactionPipeline({canon("c1ccncc1"): "pyridine"}, progress=False).react(
+            {canon("CI"): "MeI"}, reaction_list=[bad], report_unreacted=True
+        )
+    if "dropped invalid product" not in caplog.text:
+        pytest.skip("this RDKit version parses the product")
+    assert "library reactants: 1 total, 0 reacted, 1 unreacted" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# 0.5.0: write_html, write_pdf
+# --------------------------------------------------------------------------- #
+STRUCTURE_COLUMNS = ("reactant_a", "reactant_b", "product", "deprotected")
+
+
+class _TableParser(HTMLParser):
+    """Header cells and the text of every body cell of the first HTML table."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.header: list[str] = []
+        self.rows: list[list[str]] = []
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append([])
+        elif tag in ("td", "th"):
+            self._cell = []
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            text = "".join(self._cell)
+            (self.header if tag == "th" else self.rows[-1]).append(text)
+            self._cell = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+def read_html_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    parser = _TableParser()
+    parser.feed(path.read_text(encoding="utf-8"))
+    return parser.header, [r for r in parser.rows if r]  # drop the header <tr>
+
+
+def many_amines(n: int) -> dict[str, str]:
+    return {canon(f"{'C' * i}N"): f"amine_{i}" for i in range(1, n + 1)}
+
+
+@pytest.fixture()
+def deprotected(acids, amines) -> ReactionPipeline:
+    return (
+        ReactionPipeline(acids, progress=False)
+        .react(amines, reaction_list=AMIDE)
+        .deprotect()
+        .property()
+    )
+
+
+def test_write_html_matches_write_csv(deprotected, tmp_path):
+    deprotected.write_csv(tmp_path / "out.csv").write_html(tmp_path / "out.html")
+    with (tmp_path / "out.csv").open(newline="", encoding="utf-8") as fh:
+        csv_rows = list(csv.reader(fh))
+    header, rows = read_html_table(tmp_path / "out.html")
+    assert header == csv_rows[0] == list(CSV_COLUMNS)
+    assert rows == csv_rows[1:]
+    assert any(r[CSV_COLUMNS.index("deprotected")] for r in rows)  # deprotection shown
+
+
+def test_write_html_without_properties_has_base_columns(acids, amines, tmp_path):
+    ReactionPipeline(acids, progress=False).react(amines, reaction_list=AMIDE).write_html(
+        tmp_path / "out.html"
+    )
+    header, rows = read_html_table(tmp_path / "out.html")
+    assert header == list(CSV_COLUMNS[:_FIRST_PROPERTY])
+    assert all(len(r) == _FIRST_PROPERTY for r in rows)
+
+
+def test_write_html_draws_each_structure_once(deprotected, tmp_path):
+    deprotected.write_html(tmp_path / "out.html")
+    text = (tmp_path / "out.html").read_text(encoding="utf-8")
+    cells = [getattr(r, c) for r in deprotected.records for c in STRUCTURE_COLUMNS if getattr(r, c)]
+    assert len(cells) > len(set(cells))  # the shared acid appears in several rows
+    assert text.count("<symbol ") == len(set(cells))
+    assert text.count("<use ") == len(cells)
+    ids = re.findall(r'<symbol id="(m\d+)"', text)
+    assert set(re.findall(r'<use href="#(m\d+)"', text)) == set(ids)
+    assert "<img" not in text and "<script" not in text and "http" not in text.split("<svg", 1)[0]
+
+
+def test_write_html_limit(acids, tmp_path, caplog):
+    p = ReactionPipeline(acids, progress=False).react(many_amines(55), reaction_list=AMIDE)
+    assert len(p.records) == 55
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.write_html(tmp_path / "default.html")
+    assert len(read_html_table(tmp_path / "default.html")[1]) == 50
+    assert "writing the first 50 of 55 rows (5 not written)" in caplog.text
+    assert "50 of 55 rows (limit=50; 5 rows not written)" in (
+        (tmp_path / "default.html").read_text(encoding="utf-8")
+    )
+    p.write_html(tmp_path / "three.html", limit=3)
+    rows = read_html_table(tmp_path / "three.html")[1]
+    assert [r[0] for r in rows] == [r.name for r in p.records[:3]]
+    p.write_html(tmp_path / "all.html", limit=None)
+    assert len(read_html_table(tmp_path / "all.html")[1]) == 55
+    p.write_html(tmp_path / "none.html", limit=0)
+    assert read_html_table(tmp_path / "none.html")[1] == []
+
+
+@pytest.mark.parametrize("method", ["write_html", "write_pdf"])
+def test_write_html_pdf_default_limit_is_50(method):
+    sig = inspect.signature(getattr(ReactionPipeline, method))
+    assert list(sig.parameters)[1] == "filename"
+    assert sig.parameters["limit"].default == 50
+
+
+@pytest.mark.parametrize("method", ["write_html", "write_pdf"])
+@pytest.mark.parametrize(
+    ("limit", "error"), [(-1, ValueError), (2.5, TypeError), (True, TypeError)]
+)
+def test_write_html_pdf_reject_bad_limit(acids, tmp_path, method, limit, error):
+    p = ReactionPipeline(acids, progress=False)
+    with pytest.raises(error, match="limit"):
+        getattr(p, method)(tmp_path / "out", limit=limit)
+    assert not (tmp_path / "out").exists()  # checked before the file is opened
+
+
+def test_write_html_before_react_lists_library(tmp_path):
+    lib = {canon("CCO"): "ethanol", canon("c1ccccc1"): "benzene"}
+    ReactionPipeline(lib, progress=False).write_csv(tmp_path / "o.csv").write_html(
+        tmp_path / "o.html"
+    )
+    header, rows = read_html_table(tmp_path / "o.html")
+    assert rows == read_csv_rows(tmp_path / "o.csv")
+    assert (tmp_path / "o.html").read_text(encoding="utf-8").count("<symbol ") == 2
+
+
+def test_write_html_escapes_text(tmp_path):
+    ReactionPipeline({canon("CCO"): "a<b>&'c"}, progress=False).write_html(tmp_path / "o.html")
+    text = (tmp_path / "o.html").read_text(encoding="utf-8")
+    assert "a<b>" not in text
+    assert "a&lt;b&gt;&amp;" in text
+    assert read_html_table(tmp_path / "o.html")[1][0][0] == "a<b>&'c"
+
+
+def test_write_html_reports_failed_depiction(deprotected, tmp_path, monkeypatch, caplog):
+    bad = deprotected.records[0].product
+    real = pipeline_mod._draw
+
+    def fake_draw(drawer, smiles, mols):
+        return "boom" if smiles == bad else real(drawer, smiles, mols)
+
+    monkeypatch.setattr(pipeline_mod, "_draw", fake_draw)
+    with caplog.at_level(logging.WARNING, logger="rxnpipeline.pipeline"):
+        deprotected.write_html(tmp_path / "o.html")
+    assert "write_html: boom" in caplog.text
+    assert "1 of" in caplog.text and "could not be drawn" in caplog.text
+    text = (tmp_path / "o.html").read_text(encoding="utf-8")
+    assert text.count("no depiction") == sum(r.product == bad for r in deprotected.records)
+    # the row is still written, with the SMILES under the note
+    row = read_html_table(tmp_path / "o.html")[1][0]
+    assert row[CSV_COLUMNS.index("product")] == f"no depiction{bad}"
+    assert row[0] == deprotected.records[0].name
+
+
+@pytest.mark.parametrize("method", ["write_html", "write_pdf"])
+def test_write_html_pdf_leave_pipeline_unchanged(deprotected, tmp_path, method):
+    if method == "write_pdf":
+        pytest.importorskip("reportlab")
+    before_mols = {
+        s: (m.GetNumConformers(), Chem.MolToSmiles(m)) for s, m in deprotected._mols.items()
+    }
+    before = (deprotected.to_dict(), deprotected.records, deprotected.history)
+    assert getattr(deprotected, method)(tmp_path / "out") is deprotected
+    assert (deprotected.to_dict(), deprotected.records, deprotected.history) == before
+    after_mols = {
+        s: (m.GetNumConformers(), Chem.MolToSmiles(m)) for s, m in deprotected._mols.items()
+    }
+    assert after_mols == before_mols  # cached molecules got no 2D coordinates
+
+
+def test_write_pdf_writes_each_structure_once(deprotected, tmp_path):
+    pytest.importorskip("reportlab")
+    deprotected.write_pdf(tmp_path / "out.pdf")
+    data = (tmp_path / "out.pdf").read_bytes()
+    assert data.startswith(b"%PDF")
+    structures = {
+        getattr(r, c) for r in deprotected.records for c in STRUCTURE_COLUMNS if getattr(r, c)
+    }
+    assert len(re.findall(rb"/Subtype /Image", data)) == len(structures)
+
+
+def test_write_pdf_text_matches_write_csv(deprotected, tmp_path):
+    pytest.importorskip("reportlab")
+    pypdf = pytest.importorskip("pypdf")
+    deprotected.write_csv(tmp_path / "out.csv").write_pdf(tmp_path / "out.pdf")
+    text = " ".join(p.extract_text() for p in pypdf.PdfReader(tmp_path / "out.pdf").pages)
+    words = set(text.split())
+    for row in read_csv_rows(tmp_path / "out.csv"):
+        for value in row:
+            if value:
+                assert value in words, value
+
+
+def test_write_pdf_limit(acids, tmp_path, caplog):
+    pytest.importorskip("reportlab")
+    p = ReactionPipeline(acids, progress=False).react(many_amines(55), reaction_list=AMIDE)
+    with caplog.at_level(logging.INFO, logger="rxnpipeline.pipeline"):
+        p.write_pdf(tmp_path / "default.pdf")
+        p.write_pdf(tmp_path / "two.pdf", limit=2)
+        p.write_pdf(tmp_path / "none.pdf", limit=0)
+    assert "write_pdf: 50 rows, 101 structures" in caplog.text  # 1 acid, 50 amines, 50 products
+    assert "write_pdf: 2 rows" in caplog.text
+    assert "write_pdf: 0 rows, 0 structures" in caplog.text
+    assert (tmp_path / "none.pdf").read_bytes().startswith(b"%PDF")
+
+
+def test_write_pdf_without_reportlab(acids, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "reportlab", None)
+    for name in [m for m in sys.modules if m.startswith("reportlab.")]:
+        monkeypatch.setitem(sys.modules, name, None)
+    with pytest.raises(ImportError, match=r"rxnpipeline\[pdf\]"):
+        ReactionPipeline(acids, progress=False).write_pdf(tmp_path / "out.pdf")
+    assert not (tmp_path / "out.pdf").exists()

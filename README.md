@@ -20,7 +20,10 @@ public API, without changing it, to add:
   saves building blocks from one or more SDF or SMILES files.
 * **Multi-step pipelines**: `ReactionPipeline` chains reaction, deprotection
   and filter steps on building-block libraries, keeps the provenance of every
-  product, and writes CSV, SDF, SMILES or Polars DataFrame output.
+  product, and writes CSV, SDF, SMILES, HTML, PDF or Polars DataFrame output.
+* **Structure reports**: `write_html()` and `write_pdf()` write the
+  `write_csv()` table with a drawing of every structure, as one
+  self-contained HTML file (inline SVG) or a PDF file.
 * **Logging**: `setup_logging()` configures the `rxnpipeline` logger with
   timestamps and function names.
 * **Mol caching**: both `BBLibrary` and `ReactionPipeline` cache
@@ -39,6 +42,7 @@ modified; it is installed as a dependency from upstream commit `a87275a`
 ```bash
 pip install "rxnpipeline @ git+https://github.com/sunghunbae/rxnpipeline"
 pip install "rxnpipeline[polars] @ git+https://github.com/sunghunbae/rxnpipeline"  # with Polars support
+pip install "rxnpipeline[pdf] @ git+https://github.com/sunghunbae/rxnpipeline"     # with write_pdf() (ReportLab)
 ```
 
 This also installs smartreact from upstream commit
@@ -625,6 +629,8 @@ if __name__ == "__main__":  # required in scripts when n_cores > 1
         .write_csv("/data/out/products.csv")  # provenance + properties
         .write_sdf("/data/out/products.sdf")  # same columns as SD properties
         .write_smi("/data/out/products.smi")
+        .write_html("/data/out/products.html")          # first 50 rows, with structures
+        .write_pdf("/data/out/products.pdf", limit=20)  # needs rxnpipeline[pdf]
     )
     print(result)          # ReactionPipeline(n=..., records=..., steps=...)
     print(result.history)  # ['react(amide_coupling; deprotect)', 'unique', ...]
@@ -636,7 +642,7 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 
 | Method | What it does |
 | --- | --- |
-| `ReactionPipeline(library, *, n_cores=1, progress=True, limit=None, shuffle=False, random_seed=2026)` | Start a pipeline; `n_cores` and `progress` are used by every derived pipeline; `limit` caps the number of partner BBs per `react()` step, `shuffle` randomises their order first (using `random_seed`), so you can test a pipeline on a subset before running the full enumeration; each of these can be overridden per `react()` call |
+| `ReactionPipeline(library, *, n_cores=1, progress=True, limit=None, shuffle=False, random_seed=2026, report_unreacted=False)` | Start a pipeline; `n_cores` and `progress` are used by every derived pipeline; `limit` caps the number of partner BBs per `react()` step, `shuffle` randomises their order first (using `random_seed`), so you can test a pipeline on a subset before running the full enumeration; `report_unreacted` logs every reactant that gave no product (see [Unreacted reactants](#unreacted-reactants)); each of these can be overridden per `react()` call |
 | `react(partner, reaction_list="all", *, n_cores=None, progress=None, ...)` | Enumerate current library x `partner` with the bundled and/or custom reactions in `reaction_list`; keeps a record for every route to a product (chain `unique()` for one per product); logs when each stage starts and shows progress bars for computing functional-group keys and for the pairs (done, rate, time left, products) unless `progress=False`; products RDKit cannot parse (neither enumerator sanitizes its products) are dropped and logged with their reactants, reaction and the reason |
 | `deprotect(deprotections=None, *, progress=None)` | Remove protecting groups from the library and the records (each distinct structure once, with a progress bar); a structure whose deprotected form is not a valid molecule (e.g. SEM-pyrazole, which RDKit's SEM rule turns into `c1cnnc1`) keeps its original SMILES and is counted as failed |
 | `unique()` | Keep one record per final structure, e.g. after `deprotect()` merges products |
@@ -646,6 +652,8 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 | `write_csv(path)` | One row per product record; includes property columns when `property()` has been called, omits them otherwise |
 | `write_sdf(path, *, n_cores=None, progress=None)` | Same records as `write_csv`: final structures (2D) titled by name, every column as an SD property; `n_cores` / `progress` control molblock computation |
 | `write_smi(path, *, delimiter=" ", header=False)` | `SMILES name` lines, readable with `BBLibrary().append_smiles()` |
+| `write_html(filename, *, limit=50)` | The first `limit` rows of `write_csv()` (`None` = all) as one self-contained HTML table, with an SVG drawing above each SMILES |
+| `write_pdf(filename, *, limit=50)` | The first `limit` rows of `write_csv()` (`None` = all) as a landscape A4 PDF, one block of structures and values per row (requires `reportlab`) |
 | `get_mols()` | A copy of the cached `{smiles: Chem.Mol}` dictionary |
 | `write_polars()` | A Polars DataFrame matching `write_csv()` columns (requires `polars`) |
 | `to_dict()`, `records`, `history` | Current library, `ProductRecord`s of the last `react()`, and step labels |
@@ -653,6 +661,32 @@ product of acid `FNic`, then amine `BocPip`, then amine `morpholine`.
 The output methods return the same pipeline, so they can sit anywhere in the
 chain. Use absolute output paths; relative ones log a warning. Bundled
 reactions run in smartreact's `ReactionEnumerator`.
+
+#### HTML and PDF reports
+
+`write_html()` and `write_pdf()` write the same columns and values as
+`write_csv()` (property columns only after `property()`), plus drawings of
+the `reactant_a`, `reactant_b`, `product` and `deprotected` structures.
+Both take `filename` and `limit` (default `50`, `None` for every row); when
+rows are left out, the file and an INFO log message say how many.
+
+```python
+result.write_html("/data/out/products.html")              # first 50 rows
+result.write_html("/data/out/all.html", limit=None)       # every row
+result.write_pdf("/data/out/products.pdf", limit=20)      # pip install "rxnpipeline[pdf]"
+```
+
+* **HTML.** One file with no images, scripts or links to other files. Each
+  distinct structure is drawn once by RDKit as an SVG `<symbol>`, and every
+  table cell that shows it refers to it with `<use>`, so a building block that
+  appears in many rows is stored once.
+* **PDF.** Landscape A4, one block per row: the compound name, the four
+  structures with their SMILES, then the reactant names, reaction name and
+  properties. Each distinct structure is rendered once as a PNG, and the PDF
+  stores it once. ReportLab is an optional dependency, imported only when
+  `write_pdf()` is called.
+* A structure RDKit cannot draw is shown as its SMILES with a "no depiction"
+  note and counted in a warning; the row is still written.
 
 **Speed.** Bundled templates are looked up by the functional-group keys of
 both reactants, which is about 30x faster per pair than trying every template
@@ -725,6 +759,29 @@ The same `random_seed` always selects the same subset, so results are
 reproducible.  Shuffle and limit apply only to the **partner** library
 (the second argument of `react()`); the pipeline's own library is never
 truncated.
+
+#### Unreacted reactants
+
+Every `react()` step logs (INFO) how many reactants of the pipeline's
+library and of the partner library took part and how many reacted, i.e. gave
+at least one product. A reactant is unreacted when it matches no template of
+`reaction_list` with any reactant of the other library, or when all its
+products were dropped as invalid. With `report_unreacted=True` (constructor
+or `react()`), each unreacted reactant is also logged with its SMILES and
+name:
+
+```python
+ReactionPipeline(acids, report_unreacted=True).react(amines, reaction_list=["amide_coupling"])
+# INFO react(amide_coupling): library reactants: 2 total, 1 reacted, 1 unreacted
+# INFO react(amide_coupling): unreacted library reactant c1ccccc1 benzene
+# INFO react(amide_coupling): partner reactants: 3 total, 2 reacted, 1 unreacted
+# INFO react(amide_coupling): unreacted partner reactant CCOCC Et2O
+```
+
+The counts cover the reactants that were enumerated: after `limit`, and with
+`deprotect=True` after building blocks that become the same capped molecule
+are merged. Unreacted reactants are listed with their original SMILES (with
+protecting groups, not `[Xe]` caps).
 
 ### Parallel runs and the spawn start method
 
